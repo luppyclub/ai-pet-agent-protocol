@@ -1,0 +1,48 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/luppyclub/ai-pet-agent-protocol/main/schemas/offer.schema.json",
+  "title": "Offer",
+  "description": "An active, visible service offering returned by Luppy MCP.",
+  "type": "object",
+  "properties": {
+    "id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "serviceType": {
+      "$ref": "service.schema.json#/$defs/serviceType"
+    },
+    "title": {
+      "type": ["string", "null"]
+    },
+    "description": {
+      "type": ["string", "null"]
+    },
+    "durationMin": {
+      "type": "number",
+      "description": "Duration in minutes."
+    },
+    "priceFrom": {
+      "type": ["number", "null"],
+      "description": "Lowest listed category or size price; null when no price is listed."
+    },
+    "currency": {
+      "type": "string",
+      "minLength": 1
+    },
+    "isBookable": {
+      "type": "boolean"
+    }
+  },
+  "required": [
+    "id",
+    "serviceType",
+    "title",
+    "description",
+    "durationMin",
+    "priceFrom",
+    "currency",
+    "isBookable"
+  ],
+  "additionalProperties": false
+}

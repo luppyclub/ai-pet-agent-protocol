@@ -1,0 +1,15 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/luppyclub/ai-pet-agent-protocol/main/schemas/location.schema.json",
+  "title": "Location",
+  "description": "The public location model. Only Provider.city is implemented; a standalone Location result is planned.",
+  "$comment": "Luppy MCP does not expose street addresses or coordinates through its public tools.",
+  "type": "object",
+  "properties": {
+    "city": {
+      "type": ["string", "null"]
+    }
+  },
+  "required": ["city"],
+  "additionalProperties": false
+}

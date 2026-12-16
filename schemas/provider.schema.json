@@ -1,0 +1,61 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/luppyclub/ai-pet-agent-protocol/main/schemas/provider.schema.json",
+  "title": "Provider",
+  "description": "Common shape of search summaries and full provider profiles. Full profiles additionally include bio, isVerified, and offerings.",
+  "type": "object",
+  "properties": {
+    "id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "name": {
+      "type": "string"
+    },
+    "bio": {
+      "type": ["string", "null"]
+    },
+    "city": {
+      "type": ["string", "null"]
+    },
+    "rating": {
+      "type": "number",
+      "minimum": 0
+    },
+    "reviewCount": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "isVerified": {
+      "type": "boolean"
+    },
+    "priceFrom": {
+      "type": ["number", "null"]
+    },
+    "currency": {
+      "type": "string",
+      "minLength": 1
+    },
+    "url": {
+      "type": "string",
+      "format": "uri-reference"
+    },
+    "offerings": {
+      "type": "array",
+      "items": {
+        "$ref": "offer.schema.json"
+      }
+    }
+  },
+  "required": [
+    "id",
+    "name",
+    "city",
+    "rating",
+    "reviewCount",
+    "priceFrom",
+    "currency",
+    "url"
+  ],
+  "additionalProperties": false
+}

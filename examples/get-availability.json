@@ -1,0 +1,21 @@
+{
+  "operation": "getAvailability",
+  "input": {
+    "businessId": "biz_demo_001",
+    "from": "2027-01-15",
+    "days": 7,
+    "serviceType": "GROOMING"
+  },
+  "output": {
+    "slots": [
+      {
+        "id": "slot_demo_001",
+        "date": "2027-01-15",
+        "startTime": "10:00",
+        "endTime": "11:00",
+        "serviceType": "GROOMING",
+        "price": 25
+      }
+    ]
+  }
+}

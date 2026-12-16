@@ -1,0 +1,22 @@
+{
+  "operation": "search",
+  "input": {
+    "serviceType": "GROOMING",
+    "city": "example-city",
+    "limit": 2
+  },
+  "output": {
+    "results": [
+      {
+        "id": "biz_demo_001",
+        "name": "Example Paws",
+        "city": "Example City",
+        "rating": 4.8,
+        "reviewCount": 24,
+        "priceFrom": 25,
+        "currency": "USD",
+        "url": "https://example.com/providers/example-paws"
+      }
+    ]
+  }
+}

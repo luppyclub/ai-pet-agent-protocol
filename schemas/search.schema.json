@@ -1,0 +1,58 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/luppyclub/ai-pet-agent-protocol/main/schemas/search.schema.json",
+  "title": "Search operation",
+  "description": "Input and successful structuredContent for search_businesses.",
+  "type": "object",
+  "properties": {
+    "operation": {
+      "const": "search"
+    },
+    "input": {
+      "type": "object",
+      "properties": {
+        "query": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "serviceType": {
+          "$ref": "service.schema.json#/$defs/serviceType"
+        },
+        "city": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 20,
+          "default": 10
+        }
+      },
+      "anyOf": [
+        { "required": ["query"] },
+        { "required": ["serviceType"] },
+        { "required": ["city"] }
+      ],
+      "additionalProperties": false
+    },
+    "output": {
+      "type": "object",
+      "properties": {
+        "results": {
+          "type": "array",
+          "maxItems": 20,
+          "items": {
+            "$ref": "provider.schema.json"
+          }
+        }
+      },
+      "required": ["results"],
+      "additionalProperties": false
+    }
+  },
+  "required": ["operation", "input", "output"],
+  "additionalProperties": false
+}
