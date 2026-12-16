@@ -1,0 +1,30 @@
+{
+  "offer_id": "off_7f3c",
+  "provider": {
+    "id": "prv_9a1",
+    "display_name": "Walk! ATX",
+    "verified": true
+  },
+  "service": "dog_walk",
+  "region": "US-TX",
+  "city": "austin",
+  "duration_minutes": 30,
+  "price": {
+    "amount": 3500,
+    "currency": "USD"
+  },
+  "price_model": "flat",
+  "slots": [
+    {
+      "start_at": "2026-11-15T16:00:00Z",
+      "available": true
+    }
+  ],
+  "constraints": {
+    "max_weight_band": "25-40kg",
+    "temperament_flags_supported": [
+      "leash_reactive",
+      "shy"
+    ]
+  }
+}
