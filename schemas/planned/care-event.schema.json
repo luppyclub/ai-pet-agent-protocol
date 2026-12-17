@@ -1,0 +1,57 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/luppyclub/ai-pet-agent-protocol/main/schemas/planned/care-event.schema.json",
+  "title": "Planned AIPAP care event",
+  "description": "Planned signed event for an append-only pet care log.",
+  "$comment": "Planned AIPAP extension; not implemented by Luppy MCP 0.2.0.",
+  "type": "object",
+  "properties": {
+    "event_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "pet_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "type": {
+      "enum": ["walk", "feeding", "grooming", "vet_visit", "medication_given", "training", "check_in", "photo_shared"]
+    },
+    "occurred_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "duration_minutes": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "author": {
+      "type": "object",
+      "properties": {
+        "role": {
+          "type": "string",
+          "minLength": 1
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "kid": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": ["role", "id", "kid"],
+      "additionalProperties": false
+    },
+    "payload": {
+      "type": "object"
+    },
+    "signature": {
+      "type": "string",
+      "pattern": "^ed25519:"
+    }
+  },
+  "required": ["event_id", "pet_id", "type", "occurred_at", "duration_minutes", "author", "payload", "signature"],
+  "additionalProperties": false
+}

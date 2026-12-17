@@ -1,0 +1,12 @@
+{
+  "receipt_id": "rcp_01JBC1",
+  "pet_id_hash": "sha256:9f2a...example",
+  "erased_at": "2026-11-20T11:00:00Z",
+  "scope": [
+    "profile",
+    "events",
+    "media",
+    "embeddings"
+  ],
+  "signature": "ed25519:MEQCIF...example"
+}

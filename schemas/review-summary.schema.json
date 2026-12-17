@@ -1,0 +1,19 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/luppyclub/ai-pet-agent-protocol/main/schemas/review-summary.schema.json",
+  "title": "ReviewSummary",
+  "description": "Aggregate provider rating. These fields are currently flattened into Provider; a standalone result is planned.",
+  "type": "object",
+  "properties": {
+    "rating": {
+      "type": "number",
+      "minimum": 0
+    },
+    "reviewCount": {
+      "type": "integer",
+      "minimum": 0
+    }
+  },
+  "required": ["rating", "reviewCount"],
+  "additionalProperties": false
+}

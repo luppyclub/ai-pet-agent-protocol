@@ -1,0 +1,36 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/luppyclub/ai-pet-agent-protocol/main/schemas/planned/erasure-receipt.schema.json",
+  "title": "Planned AIPAP erasure receipt",
+  "description": "Planned signed receipt confirming erasure of portable pet data.",
+  "$comment": "Planned AIPAP extension; not implemented by Luppy MCP 0.2.0.",
+  "type": "object",
+  "properties": {
+    "receipt_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "pet_id_hash": {
+      "type": "string",
+      "pattern": "^sha256:"
+    },
+    "erased_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "scope": {
+      "type": "array",
+      "items": {
+        "enum": ["profile", "events", "media", "embeddings"]
+      },
+      "minItems": 1,
+      "uniqueItems": true
+    },
+    "signature": {
+      "type": "string",
+      "pattern": "^ed25519:"
+    }
+  },
+  "required": ["receipt_id", "pet_id_hash", "erased_at", "scope", "signature"],
+  "additionalProperties": false
+}

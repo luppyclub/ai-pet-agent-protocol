@@ -1,0 +1,19 @@
+{
+  "name": "ai-pet-agent-protocol",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Validation tooling for the AI Pet Agent Protocol schemas and examples",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "validate": "node scripts/validate.mjs",
+    "check:links": "node scripts/check-readme-links.mjs"
+  },
+  "devDependencies": {
+    "ajv": "^8.17.1",
+    "ajv-formats": "^3.0.1"
+  }
+}

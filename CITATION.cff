@@ -1,0 +1,16 @@
+cff-version: 1.2.0
+message: "If you use this protocol, please cite it as below."
+title: "AI Pet Agent Protocol"
+abstract: "An open protocol for AI assistants to discover pet-care providers, compare offers, check availability, and send booking requests."
+authors:
+  - name: "Luppy"
+type: software
+license: MIT
+repository-code: "https://github.com/luppyclub/ai-pet-agent-protocol"
+url: "https://luppy.club/"
+keywords:
+  - mcp
+  - ai-agents
+  - pet-care
+  - open-protocol
+  - llms

@@ -1,0 +1,61 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/luppyclub/ai-pet-agent-protocol/main/schemas/planned/aipap-booking.schema.json",
+  "title": "Planned AIPAP booking",
+  "description": "Planned portable booking request and confirmation state.",
+  "$comment": "Planned AIPAP extension; not implemented by Luppy MCP 0.2.0.",
+  "type": "object",
+  "properties": {
+    "booking_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "state": {
+      "enum": ["requested", "confirmed", "completed", "cancelled"]
+    },
+    "pet_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "offer_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "start_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "duration_minutes": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "price": {
+      "type": "object",
+      "properties": {
+        "amount": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "currency": {
+          "type": "string",
+          "pattern": "^[A-Z]{3}$"
+        }
+      },
+      "required": ["amount", "currency"],
+      "additionalProperties": false
+    },
+    "hold_until": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "requires_human_confirm": {
+      "type": "boolean"
+    },
+    "refusal_reason": {
+      "type": ["string", "null"],
+      "enum": ["slot_taken", "price_changed", "pet_constraint", "out_of_area", "insufficient_notice", "provider_unavailable", null]
+    }
+  },
+  "required": ["booking_id", "state", "pet_id", "offer_id", "start_at", "duration_minutes", "price", "hold_until", "requires_human_confirm", "refusal_reason"],
+  "additionalProperties": false
+}

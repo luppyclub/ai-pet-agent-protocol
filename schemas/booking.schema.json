@@ -1,0 +1,102 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/luppyclub/ai-pet-agent-protocol/main/schemas/booking.schema.json",
+  "title": "Booking",
+  "description": "A Luppy booking request or booking, named Deal in the implementation.",
+  "type": "object",
+  "properties": {
+    "id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "status": {
+      "type": "string",
+      "enum": [
+        "OFFERED",
+        "ACCEPTED",
+        "IN_PROCESS",
+        "DONE",
+        "CLOSED",
+        "CANCELLED",
+        "DECLINED",
+        "EXPIRED",
+        "MISSED"
+      ]
+    },
+    "price": {
+      "type": ["number", "null"]
+    },
+    "currency": {
+      "type": "string",
+      "minLength": 1
+    },
+    "startDate": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "endDate": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "notes": {
+      "type": ["string", "null"]
+    },
+    "createdAt": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "viaAssistant": {
+      "type": "boolean"
+    },
+    "pet": {
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "name": { "type": "string" }
+      },
+      "required": ["id", "name"],
+      "additionalProperties": false
+    },
+    "business": {
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "name": { "type": "string" }
+      },
+      "required": ["id", "name"],
+      "additionalProperties": false
+    },
+    "service": {
+      "type": ["object", "null"],
+      "properties": {
+        "id": { "type": "string" },
+        "serviceType": {
+          "$ref": "service.schema.json#/$defs/serviceType"
+        },
+        "title": { "type": ["string", "null"] }
+      },
+      "required": ["id", "serviceType", "title"],
+      "additionalProperties": false
+    },
+    "url": {
+      "type": "string",
+      "format": "uri-reference"
+    }
+  },
+  "required": [
+    "id",
+    "status",
+    "price",
+    "currency",
+    "startDate",
+    "endDate",
+    "notes",
+    "createdAt",
+    "viaAssistant",
+    "pet",
+    "business",
+    "service",
+    "url"
+  ],
+  "additionalProperties": false
+}

@@ -1,0 +1,15 @@
+{
+  "booking_id": "bkg_01JBB0",
+  "state": "requested",
+  "pet_id": "01JBA7Q9K2V3N4M5P6R7S8T9V0",
+  "offer_id": "off_7f3c",
+  "start_at": "2026-11-15T16:00:00Z",
+  "duration_minutes": 30,
+  "price": {
+    "amount": 3500,
+    "currency": "USD"
+  },
+  "hold_until": "2026-11-12T09:15:00Z",
+  "requires_human_confirm": true,
+  "refusal_reason": null
+}

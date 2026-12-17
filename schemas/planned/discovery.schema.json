@@ -1,0 +1,100 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/luppyclub/ai-pet-agent-protocol/main/schemas/planned/discovery.schema.json",
+  "title": "Planned AIPAP discovery document",
+  "description": "Planned /.well-known/aipet.json capability document.",
+  "$comment": "Planned AIPAP extension; not implemented by Luppy MCP 0.2.0.",
+  "type": "object",
+  "properties": {
+    "aipap_version": {
+      "const": "0.1"
+    },
+    "conformance": {
+      "type": "array",
+      "items": {
+        "enum": ["L1", "L2", "L3", "L4"]
+      },
+      "uniqueItems": true
+    },
+    "roles": {
+      "type": "array",
+      "items": {
+        "enum": ["host", "provider"]
+      },
+      "uniqueItems": true
+    },
+    "auth": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "oauth2"
+        },
+        "pkce": {
+          "type": "boolean"
+        },
+        "device_flow": {
+          "type": "boolean"
+        },
+        "authorization_endpoint": {
+          "type": "string",
+          "format": "uri"
+        },
+        "token_endpoint": {
+          "type": "string",
+          "format": "uri"
+        }
+      },
+      "required": ["type", "pkce", "device_flow", "authorization_endpoint", "token_endpoint"],
+      "additionalProperties": false
+    },
+    "endpoints": {
+      "type": "object",
+      "properties": {
+        "offers": {
+          "type": "string",
+          "format": "uri"
+        },
+        "bookings": {
+          "type": "string",
+          "format": "uri"
+        },
+        "events": {
+          "type": "string",
+          "format": "uri"
+        },
+        "export": {
+          "type": "string",
+          "format": "uri"
+        },
+        "erase": {
+          "type": "string",
+          "format": "uri"
+        }
+      },
+      "required": ["offers", "bookings", "events", "export", "erase"],
+      "additionalProperties": false
+    },
+    "currencies": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^[A-Z]{3}$"
+      },
+      "uniqueItems": true
+    },
+    "regions": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "uniqueItems": true
+    },
+    "updated_at": {
+      "type": "string",
+      "format": "date-time"
+    }
+  },
+  "required": ["aipap_version", "conformance", "roles", "auth", "endpoints", "currencies", "regions", "updated_at"],
+  "additionalProperties": false
+}

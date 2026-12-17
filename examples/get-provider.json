@@ -1,0 +1,32 @@
+{
+  "operation": "getProvider",
+  "input": {
+    "id": "biz_demo_001"
+  },
+  "output": {
+    "business": {
+      "id": "biz_demo_001",
+      "name": "Example Paws",
+      "bio": "A fictional grooming provider used in this protocol example.",
+      "city": "Example City",
+      "rating": 4.8,
+      "reviewCount": 24,
+      "isVerified": true,
+      "priceFrom": 25,
+      "currency": "USD",
+      "url": "https://example.com/providers/example-paws",
+      "offerings": [
+        {
+          "id": "offer_demo_001",
+          "serviceType": "GROOMING",
+          "title": "Basic grooming",
+          "description": "A fictional grooming appointment.",
+          "durationMin": 60,
+          "priceFrom": 25,
+          "currency": "USD",
+          "isBookable": true
+        }
+      ]
+    }
+  }
+}

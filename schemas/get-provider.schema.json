@@ -1,0 +1,49 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/luppyclub/ai-pet-agent-protocol/main/schemas/get-provider.schema.json",
+  "title": "GetProvider operation",
+  "description": "Input and successful structuredContent for get_business.",
+  "type": "object",
+  "properties": {
+    "operation": {
+      "const": "getProvider"
+    },
+    "input": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "slug": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "citySlug": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        }
+      },
+      "anyOf": [
+        { "required": ["id"] },
+        { "required": ["slug"] }
+      ],
+      "additionalProperties": false
+    },
+    "output": {
+      "type": "object",
+      "properties": {
+        "business": {
+          "$ref": "provider.schema.json"
+        }
+      },
+      "required": ["business"],
+      "additionalProperties": false
+    }
+  },
+  "required": ["operation", "input", "output"],
+  "additionalProperties": false
+}

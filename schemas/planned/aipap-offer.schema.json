@@ -1,0 +1,105 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/luppyclub/ai-pet-agent-protocol/main/schemas/planned/aipap-offer.schema.json",
+  "title": "Planned AIPAP offer",
+  "description": "Planned portable provider offer with availability and pet constraints.",
+  "$comment": "Planned AIPAP extension; not implemented by Luppy MCP 0.2.0.",
+  "type": "object",
+  "properties": {
+    "offer_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "provider": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "display_name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "verified": {
+          "type": "boolean"
+        }
+      },
+      "required": ["id", "display_name", "verified"],
+      "additionalProperties": false
+    },
+    "service": {
+      "type": "string",
+      "minLength": 1
+    },
+    "region": {
+      "type": "string",
+      "minLength": 1
+    },
+    "city": {
+      "type": "string",
+      "minLength": 1
+    },
+    "duration_minutes": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "price": {
+      "type": "object",
+      "properties": {
+        "amount": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "currency": {
+          "type": "string",
+          "pattern": "^[A-Z]{3}$"
+        }
+      },
+      "required": ["amount", "currency"],
+      "additionalProperties": false
+    },
+    "price_model": {
+      "type": "string",
+      "minLength": 1
+    },
+    "slots": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "start_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "available": {
+            "type": "boolean"
+          }
+        },
+        "required": ["start_at", "available"],
+        "additionalProperties": false
+      }
+    },
+    "constraints": {
+      "type": "object",
+      "properties": {
+        "max_weight_band": {
+          "type": "string",
+          "minLength": 1
+        },
+        "temperament_flags_supported": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "uniqueItems": true
+        }
+      },
+      "required": ["max_weight_band", "temperament_flags_supported"],
+      "additionalProperties": false
+    }
+  },
+  "required": ["offer_id", "provider", "service", "region", "city", "duration_minutes", "price", "price_model", "slots", "constraints"],
+  "additionalProperties": false
+}

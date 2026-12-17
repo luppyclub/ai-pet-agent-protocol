@@ -1,0 +1,34 @@
+{
+  "aipap_version": "0.1",
+  "conformance": [
+    "L1",
+    "L2",
+    "L3",
+    "L4"
+  ],
+  "roles": [
+    "host",
+    "provider"
+  ],
+  "auth": {
+    "type": "oauth2",
+    "pkce": true,
+    "device_flow": true,
+    "authorization_endpoint": "https://example.com/oauth/authorize",
+    "token_endpoint": "https://example.com/oauth/token"
+  },
+  "endpoints": {
+    "offers": "https://example.com/aipap/offers",
+    "bookings": "https://example.com/aipap/bookings",
+    "events": "https://example.com/aipap/events",
+    "export": "https://example.com/aipap/export",
+    "erase": "https://example.com/aipap/erase"
+  },
+  "currencies": [
+    "USD"
+  ],
+  "regions": [
+    "US-TX"
+  ],
+  "updated_at": "2026-11-12T09:00:00Z"
+}

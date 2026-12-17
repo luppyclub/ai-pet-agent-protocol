@@ -1,0 +1,16 @@
+{
+  "event_id": "evt_01JBB2",
+  "pet_id": "01JBA7Q9K2V3N4M5P6R7S8T9V0",
+  "type": "walk",
+  "occurred_at": "2026-11-15T16:32:00Z",
+  "duration_minutes": 31,
+  "author": {
+    "role": "provider",
+    "id": "prv_9a1",
+    "kid": "prv_9a1#1"
+  },
+  "payload": {
+    "distance_km": 2.1
+  },
+  "signature": "ed25519:MEUCIQ...example"
+}

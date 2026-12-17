@@ -1,0 +1,39 @@
+{
+  "operation": "sendRequest",
+  "input": {
+    "businessId": "biz_demo_001",
+    "petId": "pet_demo_001",
+    "serviceOfferingId": "offer_demo_001",
+    "startDate": "2027-01-15T10:00:00Z",
+    "endDate": "2027-01-15T11:00:00Z",
+    "notes": "Fictional booking request for the protocol example.",
+    "idempotencyKey": "demo-request-0001"
+  },
+  "output": {
+    "deal": {
+      "id": "deal_demo_001",
+      "status": "OFFERED",
+      "price": 25,
+      "currency": "USD",
+      "startDate": "2027-01-15T10:00:00.000Z",
+      "endDate": "2027-01-15T11:00:00.000Z",
+      "notes": "Fictional booking request for the protocol example.",
+      "createdAt": "2027-01-10T12:00:00.000Z",
+      "viaAssistant": true,
+      "pet": {
+        "id": "pet_demo_001",
+        "name": "Demo Dog"
+      },
+      "business": {
+        "id": "biz_demo_001",
+        "name": "Example Paws"
+      },
+      "service": {
+        "id": "offer_demo_001",
+        "serviceType": "GROOMING",
+        "title": "Basic grooming"
+      },
+      "url": "https://example.com/bookings/deal_demo_001"
+    }
+  }
+}
