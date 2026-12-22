@@ -444,4 +444,4 @@ These are planned target rules. Current implemented Luppy privacy boundaries and
 
 ## 21. Pet device profile (0.2 draft)
 
-The [AIPAP Device Profile](docs/DEVICES.md) is an optional `planned` extension for feeders, fountains, litter boxes, scales, and trackers: MQTT transport and pairing, device messages, and mandatory safety rules. It has its own version, `0.2`, and changes no 0.1 message. Schemas and examples are in `schemas/planned/devices/` and `examples/planned/devices/`. Neither Luppy nor any device or gateway implements it yet.
+The [AIPAP Device Profile](docs/DEVICES.md) is an optional `planned` extension for feeders, fountains, litter boxes, scales, and trackers: MQTT transport and pairing, device messages, and mandatory safety rules. It has its own version, `0.2`, and changes no 0.1 message. Schemas and examples are in `schemas/planned/devices/` and `examples/planned/devices/`. No gateway or Luppy service implements it yet; a [prototype feeder firmware](firmware/README.md) is not tested on real hardware.

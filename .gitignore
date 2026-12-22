@@ -1,2 +1,6 @@
 node_modules/
 .DS_Store
+firmware/tests/build/
+.esphome/
+secrets.yaml
+__pycache__/
