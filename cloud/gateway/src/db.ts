@@ -10,6 +10,8 @@ export interface DeviceRow {
   description_json: string | null;
   state_json: string | null;
   pet_ids_json: string;
+  bridge_source: string | null;
+  last_seen_at: string | null;
   created_at: string;
   updated_at: string;
   unpaired_at: string | null;
@@ -74,7 +76,8 @@ export type ConfirmFeedRequestResult =
   | { outcome: "already_handled"; status: string }
   | { outcome: "expired" }
   | { outcome: "invalid_code" }
-  | { outcome: "grant_inactive" };
+  | { outcome: "grant_inactive" }
+  | { outcome: "read_only" };
 
 export type DenyFeedRequestResult =
   | { outcome: "denied"; request: FeedRequestRow }
@@ -114,9 +117,19 @@ export class GatewayDatabase {
         description_json TEXT,
         state_json TEXT,
         pet_ids_json TEXT NOT NULL DEFAULT '[]',
+        bridge_source TEXT,
+        last_seen_at TEXT,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL,
         unpaired_at TEXT
+      );
+
+      CREATE TABLE IF NOT EXISTS bridge_event_dedup (
+        device_id TEXT NOT NULL,
+        dedup_key TEXT NOT NULL,
+        seq INTEGER NOT NULL,
+        PRIMARY KEY (device_id, dedup_key),
+        FOREIGN KEY (device_id) REFERENCES devices(device_id)
       );
 
       CREATE TABLE IF NOT EXISTS events (
@@ -192,6 +205,35 @@ export class GatewayDatabase {
     if (!grantCols.some((c) => c.name === "principal_type")) {
       this.db.exec("ALTER TABLE grants ADD COLUMN principal_type TEXT NOT NULL DEFAULT 'helper';");
     }
+
+    // Upgrade existing devices tables created before bridge_source / last_seen_at were added.
+    const deviceCols = this.db.prepare("PRAGMA table_info(devices)").all() as Array<{ name: string }>;
+    if (!deviceCols.some((c) => c.name === "bridge_source")) {
+      this.db.exec("ALTER TABLE devices ADD COLUMN bridge_source TEXT;");
+    }
+    if (!deviceCols.some((c) => c.name === "last_seen_at")) {
+      this.db.exec("ALTER TABLE devices ADD COLUMN last_seen_at TEXT;");
+    }
+  }
+
+  /**
+   * Ensures a bridged read-only device row exists. Returns false if the device was
+   * explicitly unpaired (so the bridge does not silently re-add it).
+   */
+  upsertBridgedDevice(deviceId: string, name: string, bridgeSource: string, nowIso: string): boolean {
+    const existing = this.db
+      .prepare(`SELECT unpaired_at FROM devices WHERE device_id = ?`)
+      .get(deviceId) as { unpaired_at: string | null } | undefined;
+    if (existing) {
+      return existing.unpaired_at === null;
+    }
+    this.db
+      .prepare(
+        `INSERT INTO devices (device_id, name, availability, pet_ids_json, bridge_source, created_at, updated_at)
+         VALUES (?, ?, 'offline', '[]', ?, ?, ?)`,
+      )
+      .run(deviceId, name, bridgeSource, nowIso, nowIso);
+    return true;
   }
 
   createDevice(deviceId: string, name: string, nowIso: string): void {
@@ -245,6 +287,37 @@ export class GatewayDatabase {
     this.db
       .prepare(`UPDATE devices SET availability = ?, updated_at = ? WHERE device_id = ? AND unpaired_at IS NULL`)
       .run(status, nowIso, deviceId);
+  }
+
+  /**
+   * Records a bridged device as online and refreshes its message watchdog timestamp.
+   */
+  markBridgedDeviceSeen(deviceId: string, nowIso: string): void {
+    this.db
+      .prepare(
+        `UPDATE devices
+         SET availability = 'online', last_seen_at = ?, updated_at = ?
+         WHERE device_id = ? AND bridge_source IS NOT NULL AND unpaired_at IS NULL`,
+      )
+      .run(nowIso, nowIso, deviceId);
+  }
+
+  /**
+   * Marks silent bridged devices offline once their last observed message is at or
+   * before cutoffIso. Only affects devices matching bridgeSource.
+   */
+  markStaleBridgedDevicesOffline(bridgeSource: string, cutoffIso: string, nowIso: string): number {
+    const res = this.db
+      .prepare(
+        `UPDATE devices
+         SET availability = 'offline', updated_at = ?
+         WHERE bridge_source = ?
+           AND unpaired_at IS NULL
+           AND availability = 'online'
+           AND COALESCE(last_seen_at, updated_at) <= ?`,
+      )
+      .run(nowIso, bridgeSource, cutoffIso);
+    return Number(res.changes);
   }
 
   updateDescription(deviceId: string, descriptionJson: string, nowIso: string): void {
@@ -315,6 +388,58 @@ export class GatewayDatabase {
       }
       this.db.exec("COMMIT;");
       return inserted;
+    } catch (error) {
+      this.db.exec("ROLLBACK;");
+      throw error;
+    }
+  }
+
+  /**
+   * Atomically stores a bridged event once per (device_id, dedup_key) with a strictly
+   * monotonic seq that survives restarts. Never creates gateway-signed care events.
+   */
+  insertBridgedEventOnce(params: {
+    deviceId: string;
+    dedupKey: string;
+    occurredAt: string | null;
+    type: string;
+    buildPayload: (seq: number) => Record<string, unknown>;
+    receivedAt: string;
+  }): { inserted: boolean; seq: number } {
+    this.db.exec("BEGIN IMMEDIATE;");
+    try {
+      const existing = this.db
+        .prepare(`SELECT seq FROM bridge_event_dedup WHERE device_id = ? AND dedup_key = ?`)
+        .get(params.deviceId, params.dedupKey) as { seq: number } | undefined;
+      if (existing) {
+        this.db.exec("ROLLBACK;");
+        return { inserted: false, seq: existing.seq };
+      }
+
+      const maxRow = this.db
+        .prepare(`SELECT COALESCE(MAX(seq), 0) AS max_seq FROM events WHERE device_id = ?`)
+        .get(params.deviceId) as { max_seq: number };
+      const nextSeq = maxRow.max_seq + 1;
+      const payload = params.buildPayload(nextSeq);
+
+      this.db
+        .prepare(
+          `INSERT INTO events (device_id, seq, occurred_at, type, payload_json, received_at)
+           VALUES (?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          params.deviceId,
+          nextSeq,
+          params.occurredAt,
+          params.type,
+          JSON.stringify(payload),
+          params.receivedAt,
+        );
+      this.db
+        .prepare(`INSERT INTO bridge_event_dedup (device_id, dedup_key, seq) VALUES (?, ?, ?)`)
+        .run(params.deviceId, params.dedupKey, nextSeq);
+      this.db.exec("COMMIT;");
+      return { inserted: true, seq: nextSeq };
     } catch (error) {
       this.db.exec("ROLLBACK;");
       throw error;
@@ -616,11 +741,15 @@ export class GatewayDatabase {
         }
       }
       const device = this.db
-        .prepare(`SELECT device_id FROM devices WHERE device_id = ? AND unpaired_at IS NULL`)
-        .get(row.device_id) as { device_id: string } | undefined;
+        .prepare(`SELECT device_id, bridge_source FROM devices WHERE device_id = ? AND unpaired_at IS NULL`)
+        .get(row.device_id) as { device_id: string; bridge_source: string | null } | undefined;
       if (!device) {
         this.db.exec("ROLLBACK;");
         return { outcome: "not_found" };
+      }
+      if (device.bridge_source !== null) {
+        this.db.exec("ROLLBACK;");
+        return { outcome: "read_only" };
       }
 
       const cmd = params.buildCommand(row);

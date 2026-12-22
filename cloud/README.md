@@ -108,3 +108,14 @@ If you also created `cloud/.env`, remove it manually: `rm -f cloud/.env`.
 npm --prefix simulator ci && npm --prefix simulator run build && npm --prefix simulator test
 npm --prefix cloud/gateway ci && npm --prefix cloud/gateway run build && npm --prefix cloud/gateway test
 ```
+
+## Optional Petlibro local bridge (read-only, bridged, not conformant)
+
+Feeders already pointed at a local MQTT broker with [petlibro-local](https://github.com/smcneece/petlibro-local) (MIT) can be exposed passively in the gateway by setting `AIPAP_PETLIBRO_BROKER_URL` (for example `mqtt://<broker-lan-ip>:1883` on a trusted local network; avoid `127.0.0.1` under Compose because it points to the gateway container itself). The bridge is disabled by default.
+
+- **Read-only.** Subscribes only to documented `heart/post` and `event/post` topics for `PLAF103`, `PLAF301`, `PLAF108`, and `PLAF203`. Never publishes to the vendor broker.
+- **Marked `bridged, not conformant`.** Plaintext MQTT (port 1883) and vendor firmware do not meet the mandatory rules in [`docs/DEVICES.md`](../docs/DEVICES.md) §5 and §13. All commands (`POST /v1/devices/{id}/commands`, MCP `feed_request`, and feed request confirmations) are rejected with `not_allowed`.
+- **Optional calibration.** Petlibro reports portions (`actualGrainNum`), not grams; leave `AIPAP_PETLIBRO_GRAMS_PER_PORTION` unset to keep `amount_g: null` alongside `portions`.
+- **Not tested on real Petlibro hardware.** Verified only with automated tests using messages documented in `petlibro-local`. No `petkit-local` (GPL-3.0) code is included.
+
+Optional environment variables: `AIPAP_PETLIBRO_BROKER_URL`, `AIPAP_PETLIBRO_USERNAME`, `AIPAP_PETLIBRO_PASSWORD` / `AIPAP_PETLIBRO_PASSWORD_FILE`, `AIPAP_PETLIBRO_SERIALS` (comma-separated allowlist), `AIPAP_PETLIBRO_GRAMS_PER_PORTION`. The native AIPAP broker (`AIPAP_BROKER_URL`) always requires `mqtts://`.

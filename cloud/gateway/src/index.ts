@@ -4,6 +4,7 @@ import { loadConfig } from "./config.js";
 import { loadOrCreateSigningKey } from "./crypto.js";
 import { GatewayDatabase } from "./db.js";
 import { GatewayMqtt } from "./mqtt.js";
+import { startPetlibroBridge, type PetlibroBridge } from "./petlibro-bridge.js";
 import { loadDeviceSchemas } from "./schemas.js";
 import { createGatewayServer } from "./server.js";
 
@@ -26,6 +27,28 @@ async function main(): Promise<void> {
   });
 
   await mqtt.waitUntilReady();
+
+  let petlibroBridge: PetlibroBridge | null = null;
+  if (cfg.petlibroBridge) {
+    petlibroBridge = startPetlibroBridge(
+      {
+        brokerUrl: cfg.petlibroBridge.brokerUrl,
+        username: cfg.petlibroBridge.username,
+        password: cfg.petlibroBridge.password,
+        db,
+        allowedSerials: cfg.petlibroBridge.allowedSerials,
+        gramsPerPortion: cfg.petlibroBridge.gramsPerPortion,
+      },
+      {
+        onConnected: () => {
+          console.log("Petlibro read-only bridge connected (bridged, not conformant; not tested on real hardware)");
+        },
+        onUnreachable: () => {
+          console.warn("Petlibro read-only bridge broker not reachable yet; gateway continues and will keep reconnecting");
+        },
+      },
+    );
+  }
 
   const auth = new Authenticator(cfg.ownerToken, cfg.ownerId, db);
   const server = createGatewayServer({
@@ -53,6 +76,9 @@ async function main(): Promise<void> {
 
   const shutdown = async () => {
     server.close();
+    if (petlibroBridge) {
+      await petlibroBridge.close();
+    }
     await mqtt.close();
     db.close();
     process.exit(0);
