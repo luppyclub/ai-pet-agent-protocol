@@ -1,0 +1,6 @@
+# The emulated feeder reaches this computer as 10.0.2.2, so the broker certificate must
+# name that address. Use with cloud/compose.yaml and cloud/compose.localhost.yaml.
+services:
+  init:
+    environment:
+      AIPAP_BROKER_SAN: IP:10.0.2.2

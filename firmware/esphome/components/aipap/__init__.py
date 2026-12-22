@@ -16,6 +16,7 @@ DEPENDENCIES = ["time"]
 CONF_DEVICE_ID = "device_id"
 CONF_MANUFACTURER = "manufacturer"
 CONF_MOTOR_OUTPUT = "motor_output"
+CONF_MOTOR_DIRECTION_OUTPUT = "motor_direction_output"
 CONF_DISPENSE_SENSOR = "dispense_sensor"
 CONF_FOOD_LOW_SENSOR = "food_low_sensor"
 CONF_STEP_G = "step_g"
@@ -62,6 +63,7 @@ CONFIG_SCHEMA = cv.All(
             cv.Optional(CONF_MODEL, default=""): cv.All(cv.string, cv.Length(max=64)),
             cv.Required(CONF_TIME_ID): cv.use_id(time_.RealTimeClock),
             cv.Required(CONF_MOTOR_OUTPUT): cv.use_id(output.BinaryOutput),
+            cv.Optional(CONF_MOTOR_DIRECTION_OUTPUT): cv.use_id(output.BinaryOutput),
             cv.Required(CONF_DISPENSE_SENSOR): cv.use_id(binary_sensor.BinarySensor),
             cv.Optional(CONF_FOOD_LOW_SENSOR): cv.use_id(binary_sensor.BinarySensor),
             cv.Required(CONF_STEP_G): grams,
@@ -85,9 +87,9 @@ CONFIG_SCHEMA = cv.All(
 )
 
 
-def _check_motor_output(config, full):
+def _check_motor_output(config, full, key):
     """The safety timer switches the motor outside the main loop, so no bus may be needed."""
-    motor = config[CONF_MOTOR_OUTPUT]
+    motor = config[key]
     for block in full.get("output", []):
         if block[CONF_ID] != motor:
             continue
@@ -99,7 +101,7 @@ def _check_motor_output(config, full):
         ):
             return
     raise cv.Invalid(
-        "motor_output must be a gpio output on a pin of the ESP32, without power_supply"
+        f"{key} must be a gpio output on a pin of the ESP32, without power_supply"
     )
 
 
@@ -109,7 +111,9 @@ def _final_validate(config):
         # ESPHome has no MQTT client on host: the logic runs there without a broker.
         return config
     full = fv.full_config.get()
-    _check_motor_output(config, full)
+    for key in (CONF_MOTOR_OUTPUT, CONF_MOTOR_DIRECTION_OUTPUT):
+        if key in config:
+            _check_motor_output(config, full, key)
     mqtt = full.get("mqtt")
     if mqtt is None:
         raise cv.Invalid("aipap needs the mqtt component")
@@ -160,6 +164,9 @@ async def to_code(config):
 
     cg.add(var.set_time(await cg.get_variable(config[CONF_TIME_ID])))
     cg.add(var.set_motor_output(await cg.get_variable(config[CONF_MOTOR_OUTPUT])))
+    if CONF_MOTOR_DIRECTION_OUTPUT in config:
+        direction = await cg.get_variable(config[CONF_MOTOR_DIRECTION_OUTPUT])
+        cg.add(var.set_motor_direction_output(direction))
     cg.add(var.set_dispense_sensor(await cg.get_variable(config[CONF_DISPENSE_SENSOR])))
     if CONF_FOOD_LOW_SENSOR in config:
         sensor = await cg.get_variable(config[CONF_FOOD_LOW_SENSOR])

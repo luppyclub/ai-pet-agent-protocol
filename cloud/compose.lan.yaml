@@ -1,0 +1,15 @@
+# Optional overlay for a real device on your home network: publishes the MQTT broker (TLS)
+# on one LAN address, puts that address into the broker certificate, and returns it from
+# pairing. The HTTP API is not exposed.
+# Usage: AIPAP_LAN_IP=192.168.1.10 docker compose -f cloud/compose.yaml \
+#          -f cloud/compose.localhost.yaml -f cloud/compose.lan.yaml up -d --build
+services:
+  init:
+    environment:
+      AIPAP_BROKER_SAN: IP:${AIPAP_LAN_IP:?set it to the LAN address of this computer}
+  gateway:
+    environment:
+      AIPAP_PUBLIC_BROKER_URL: mqtts://${AIPAP_LAN_IP}:8883
+  mosquitto:
+    ports:
+      - "${AIPAP_LAN_IP}:8883:8883"

@@ -17,18 +17,25 @@ if [ ! -f "$CERTS_DIR/ca.crt" ] || [ ! -f "$CERTS_DIR/ca.key" ]; then
     -out "$CERTS_DIR/ca.crt"
 fi
 
-if [ ! -f "$CERTS_DIR/server.crt" ] || [ ! -f "$CERTS_DIR/server.key" ]; then
+# Devices verify the broker certificate, so it must name the address they connect to.
+# AIPAP_BROKER_SAN adds names, for example "IP:192.168.1.10". A new value issues a new
+# broker certificate from the same CA; restart Mosquitto to load it.
+SAN="DNS:mosquitto,DNS:localhost,IP:127.0.0.1${AIPAP_BROKER_SAN:+,$AIPAP_BROKER_SAN}"
+
+if [ ! -f "$CERTS_DIR/server.crt" ] || [ ! -f "$CERTS_DIR/server.key" ] ||
+  [ "$(cat "$CERTS_DIR/server.san" 2>/dev/null)" != "$SAN" ]; then
   openssl ecparam -name prime256v1 -genkey -noout -out "$CERTS_DIR/server.key"
-  cat > /tmp/mosquitto-ext.cnf <<'EOF'
+  cat > /tmp/mosquitto-ext.cnf <<EOF
 basicConstraints=CA:FALSE
 keyUsage=critical,digitalSignature,keyEncipherment
 extendedKeyUsage=serverAuth
-subjectAltName=DNS:mosquitto,DNS:localhost,IP:127.0.0.1
+subjectAltName=$SAN
 EOF
   openssl req -new -key "$CERTS_DIR/server.key" -subj "/CN=mosquitto" -out /tmp/mosquitto.csr
   openssl x509 -req -in /tmp/mosquitto.csr -CA "$CERTS_DIR/ca.crt" -CAkey "$CERTS_DIR/ca.key" \
     -CAcreateserial -out "$CERTS_DIR/server.crt" -days 825 -sha256 -extfile /tmp/mosquitto-ext.cnf
   rm -f /tmp/mosquitto.csr /tmp/mosquitto-ext.cnf "$CERTS_DIR/ca.srl"
+  printf '%s' "$SAN" > "$CERTS_DIR/server.san"
 fi
 
 # Generate random credentials on first run. No default passwords exist anywhere.

@@ -1,0 +1,9 @@
+# The same image with the state kept in memory, for the exchange with the cloud: QEMU is
+# too slow at flash writes for it (../../README.md). run.mjs builds this first.
+
+packages:
+  qemu: !include solo.qemu.yaml
+
+esphome:
+  build_flags:
+    - -DAIPAP_QEMU_RAM_STORAGE

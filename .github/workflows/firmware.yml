@@ -40,3 +40,51 @@ jobs:
       # Placeholder values only: the image built here is not published.
       - run: cp firmware/esphome/secrets.example.yaml firmware/esphome/secrets.yaml
       - run: esphome compile firmware/esphome/feeder-esp32.yaml
+
+  solo:
+    name: PetKit Solo build and exchange with the cloud (QEMU)
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      QEMU_URL: https://github.com/espressif/qemu/releases/download/esp-develop-9.2.2-20261109/qemu-xtensa-softmmu-esp_develop_9.2.2_20261109-x86_64-linux-gnu.tar.xz
+      QEMU_SHA256: fbc3bffa9fa71192847969a627a584aabe2e86d85bed4902a096ff06c2b8a815
+      COMPOSE_FILE: cloud/compose.yaml:cloud/compose.localhost.yaml:firmware/tests/qemu/compose.qemu.yaml
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: pip install esphome==2026.12.2
+      - name: Build the Solo configuration
+        run: |
+          # Placeholder values only: the image built here is not published.
+          cp firmware/esphome/secrets.example.yaml firmware/esphome/secrets.yaml
+          esphome compile firmware/esphome/feeder-petkit-solo.yaml
+      - name: Install Espressif QEMU
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libgcrypt20 libpixman-1-0 libsdl2-2.0-0 libslirp0
+          curl -fsSL -o "$RUNNER_TEMP/qemu.tar.xz" "$QEMU_URL"
+          echo "$QEMU_SHA256  $RUNNER_TEMP/qemu.tar.xz" | sha256sum --check
+          tar -xf "$RUNNER_TEMP/qemu.tar.xz" -C "$RUNNER_TEMP"
+      - name: Validate the home network overlay
+        run: |
+          AIPAP_LAN_IP=192.0.2.10 docker compose -f cloud/compose.yaml \
+            -f cloud/compose.localhost.yaml -f cloud/compose.lan.yaml config --quiet
+      - name: Start the broker and gateway
+        run: docker compose up -d --build --wait
+      - name: Run the firmware against them
+        run: |
+          AIPAP_OWNER_TOKEN="$(docker compose exec -T gateway cat /secrets/owner-token)"
+          echo "::add-mask::$AIPAP_OWNER_TOKEN"
+          export AIPAP_OWNER_TOKEN
+          QEMU="$RUNNER_TEMP/qemu/bin/qemu-system-xtensa" node firmware/tests/qemu/run.mjs
+      - name: Show logs on failure
+        if: failure()
+        run: docker compose logs --no-color
+      - name: Tear down and delete all data
+        if: always()
+        run: docker compose down -v
