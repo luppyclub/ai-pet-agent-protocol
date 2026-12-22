@@ -1,0 +1,100 @@
+# Self-hosted AIPAP Cloud & Virtual Feeder
+
+Status: **Draft reference implementation (`planned` protocol 0.2)**. Runs locally for testing the [AIPAP Device Profile 0.2](../docs/DEVICES.md) without hardware. Not deployed to any Luppy server, and no physical device firmware is included yet. Assistant confirmation requests and MCP tools are `planned`.
+
+## What is included
+
+- **Eclipse Mosquitto 2.0** (`eclipse-mosquitto:2.0`, EPL-2.0 / EDL-1.0) with TLS 1.2+ only, no anonymous access, and the Dynamic Security Plugin enforcing per-device topic ACLs.
+- **TypeScript gateway** (`cloud/gateway/`) using Node.js 22+ built-in `node:sqlite`, `node:http`, and `mqtt`. Pairs devices, validates messages against `schemas/planned/devices/`, stores events (deduplicated by `device_id` + `seq`) and latest state, signs `feeding` care events with Ed25519 (RFC 8785 JCS) when a single pet is assigned, and manages time-limited revocable helper grants.
+- **Virtual feeder simulator** (`simulator/`) following `docs/DEVICES.md` §4.3, §4.4, §4.5, §5, and §8 (including offline POSIX TZ schedule, command check order, replay protection, expiry, limits, durable event queue, and both `busy` conditions).
+
+## Security defaults
+
+- **No ports are exposed externally by default.** `compose.yaml` keeps both Mosquitto and the gateway on the internal Docker Compose network only.
+- **No default passwords or tokens exist.** On first start, the `init` container generates a local CA, a broker TLS certificate, a random MQTT password for the gateway, and a random owner bearer token into private Docker volumes. Generated secrets are never printed to container logs.
+
+## Quick start (one command)
+
+Start Mosquitto, the gateway, and an auto-paired virtual feeder:
+
+```sh
+docker compose -f cloud/compose.yaml --profile simulator up -d --build
+```
+
+Check health:
+
+```sh
+docker compose -f cloud/compose.yaml ps
+```
+
+Read your generated owner token (keep it private):
+
+```sh
+TOKEN=$(docker compose -f cloud/compose.yaml exec -T gateway cat /secrets/owner-token)
+```
+
+Optional: bind the gateway HTTP API (`127.0.0.1:8080`) and MQTT broker (`127.0.0.1:8883`) to localhost only:
+
+```sh
+docker compose -f cloud/compose.yaml -f cloud/compose.localhost.yaml --profile simulator up -d --build
+```
+
+To supply your own secrets instead of generating them, copy `cloud/.env.example` to `cloud/.env` and fill in `AIPAP_OWNER_TOKEN` (24+ chars) and `AIPAP_BROKER_PASSWORD`.
+
+## HTTP API
+
+All endpoints except `GET /health` and `GET /v1/keys/{kid}` require `Authorization: Bearer <token>`.
+
+| Method & path | Who | Purpose |
+| --- | --- | --- |
+| `GET /health` | Any | Liveness and MQTT connection status |
+| `GET /v1/keys/{kid}` | Any | Ed25519 public key (JWK and PEM) for verifying care events |
+| `POST /v1/devices` | Owner | Pair a device; returns opaque `device_id`, 256-bit `password`, broker URL, and CA cert |
+| `GET /v1/devices` | Owner, Helper | List devices (helpers see only devices in their active grant) |
+| `GET /v1/devices/{id}` | Owner, Helper | Device description, latest state, and availability (`404` for foreign devices) |
+| `DELETE /v1/devices/{id}` | Owner | Unpair a device and revoke its broker account and ACL role |
+| `PUT /v1/devices/{id}/pets` | Owner | Assign pet IDs (`{ "pet_ids": ["..."] }`) for care event generation |
+| `GET /v1/devices/{id}/events` | Owner, Helper | Stored events ordered by `seq` (`?since_seq=0&limit=100`) |
+| `GET /v1/devices/{id}/care-events` | Owner | Signed `feeding` care events (created only when exactly one pet is assigned) |
+| `POST /v1/devices/{id}/commands` | Owner, Helper | Publish a command (`actor` is always derived from the bearer token) |
+| `GET /v1/devices/{id}/commands/{cmdId}` | Owner, Helper | Command status and device reply |
+| `POST /v1/grants` | Owner | Create a temporary helper grant (`helper_id`, `device_ids`, `actions`, `expires_at`) |
+| `GET /v1/grants` | Owner | List grants (token hashes are never returned) |
+| `DELETE /v1/grants/{grantId}` | Owner | Immediately revoke a helper grant |
+
+### Try it (with `cloud/compose.localhost.yaml` enabled)
+
+```sh
+# List devices and get the virtual feeder ID
+DEVICE_ID=$(curl -sf -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8080/v1/devices | node -e "const d = JSON.parse(require('fs').readFileSync(0,'utf8')); console.log(d.devices[0].device_id)")
+
+# Set limits (required before feeding)
+curl -sf -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"type":"feeder.set_limits","params":{"portion_max_g":40,"daily_max_g":120}}' \
+  "http://127.0.0.1:8080/v1/devices/$DEVICE_ID/commands"
+
+# Feed 20 g
+curl -sf -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"type":"feeder.feed","params":{"amount_g":20}}' \
+  "http://127.0.0.1:8080/v1/devices/$DEVICE_ID/commands"
+
+# Inspect stored events
+curl -sf -H "Authorization: Bearer $TOKEN" "http://127.0.0.1:8080/v1/devices/$DEVICE_ID/events"
+```
+
+## Delete all data
+
+Stop all containers and remove every volume (database, events, TLS CA/certs, secrets, broker state, and simulator state):
+
+```sh
+docker compose -f cloud/compose.yaml --profile simulator down -v
+```
+
+If you also created `cloud/.env`, remove it manually: `rm -f cloud/.env`.
+
+## Run tests locally (without Docker)
+
+```sh
+npm --prefix simulator ci && npm --prefix simulator run build && npm --prefix simulator test
+npm --prefix cloud/gateway ci && npm --prefix cloud/gateway run build && npm --prefix cloud/gateway test
+```

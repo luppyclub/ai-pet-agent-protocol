@@ -1,0 +1,60 @@
+import { readFileSync } from "node:fs";
+import { Authenticator } from "./auth.js";
+import { loadConfig } from "./config.js";
+import { loadOrCreateSigningKey } from "./crypto.js";
+import { GatewayDatabase } from "./db.js";
+import { GatewayMqtt } from "./mqtt.js";
+import { loadDeviceSchemas } from "./schemas.js";
+import { createGatewayServer } from "./server.js";
+
+async function main(): Promise<void> {
+  const cfg = loadConfig();
+  const caCertPem = readFileSync(cfg.caCertPath, "utf8");
+  const schemas = loadDeviceSchemas(cfg.schemasDir);
+  const signingKey = loadOrCreateSigningKey(cfg.signingKeyPath, cfg.signingKid);
+  const db = new GatewayDatabase(cfg.dbPath);
+
+  const mqtt = new GatewayMqtt({
+    brokerUrl: cfg.brokerUrl,
+    username: cfg.brokerUsername,
+    password: cfg.brokerPassword,
+    caCert: caCertPem,
+    db,
+    schemas,
+    signingKey,
+    useMosquittoDynsec: true,
+  });
+
+  await mqtt.waitUntilReady();
+
+  const auth = new Authenticator(cfg.ownerToken, cfg.ownerId, db);
+  const server = createGatewayServer({
+    db,
+    mqtt,
+    auth,
+    schemas,
+    signingKey,
+    publicBrokerUrl: cfg.publicBrokerUrl,
+    caCertPem,
+  });
+
+  await new Promise<void>((resolve) => {
+    server.listen(cfg.httpPort, cfg.httpHost, () => resolve());
+  });
+
+  console.log(`AIPAP gateway listening on http://${cfg.httpHost}:${cfg.httpPort}`);
+
+  const shutdown = async () => {
+    server.close();
+    await mqtt.close();
+    db.close();
+    process.exit(0);
+  };
+  process.on("SIGINT", () => void shutdown());
+  process.on("SIGTERM", () => void shutdown());
+}
+
+main().catch((error) => {
+  console.error(error instanceof Error ? error.message : String(error));
+  process.exit(1);
+});

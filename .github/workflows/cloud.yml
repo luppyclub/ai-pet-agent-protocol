@@ -1,0 +1,50 @@
+name: Cloud and simulator
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  unit-and-integration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Build and test simulator
+        run: |
+          npm --prefix simulator ci
+          npm --prefix simulator run build
+          npm --prefix simulator test
+      - name: Build and test gateway
+        run: |
+          npm --prefix cloud/gateway ci
+          npm --prefix cloud/gateway run build
+          npm --prefix cloud/gateway test
+
+  compose-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Validate default compose configuration
+        run: docker compose -f cloud/compose.yaml config --quiet
+      - name: Start Mosquitto, gateway, and simulator
+        run: docker compose -f cloud/compose.yaml -f cloud/compose.localhost.yaml --profile simulator up -d --build --wait
+      - name: Run end-to-end smoke test
+        run: node scripts/smoke-compose.mjs
+      - name: Show logs on failure
+        if: failure()
+        run: docker compose -f cloud/compose.yaml -f cloud/compose.localhost.yaml --profile simulator logs --no-color
+      - name: Tear down and delete all data
+        if: always()
+        run: docker compose -f cloud/compose.yaml -f cloud/compose.localhost.yaml --profile simulator down -v

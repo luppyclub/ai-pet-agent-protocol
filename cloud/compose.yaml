@@ -1,0 +1,97 @@
+# Self-hosted AIPAP device cloud (draft 0.2).
+# No ports are exposed to the host or internet by default.
+# No default passwords exist: the `init` service generates a local CA, broker
+# certificate, and random credentials on first start.
+#
+# To bind localhost-only ports for host CLI/browser use, add:
+#   -f cloud/compose.localhost.yaml
+
+services:
+  init:
+    build:
+      context: ..
+      dockerfile: cloud/mosquitto/Dockerfile.init
+    environment:
+      AIPAP_OWNER_TOKEN: ${AIPAP_OWNER_TOKEN:-}
+      AIPAP_BROKER_PASSWORD: ${AIPAP_BROKER_PASSWORD:-}
+    volumes:
+      - certs:/certs
+      - secrets:/secrets
+      - mosquitto_data:/mosquitto/data
+    restart: "no"
+
+  mosquitto:
+    image: eclipse-mosquitto:2.0
+    depends_on:
+      init:
+        condition: service_completed_successfully
+    volumes:
+      - ./mosquitto/mosquitto.conf:/mosquitto/config/mosquitto.conf:ro
+      - certs:/mosquitto/certs:ro
+      - mosquitto_data:/mosquitto/data
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z 127.0.0.1 8883"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  gateway:
+    build:
+      context: ..
+      dockerfile: cloud/gateway/Dockerfile
+    depends_on:
+      init:
+        condition: service_completed_successfully
+      mosquitto:
+        condition: service_healthy
+    environment:
+      AIPAP_BROKER_URL: mqtts://mosquitto:8883
+      AIPAP_PUBLIC_BROKER_URL: mqtts://mosquitto:8883
+      AIPAP_BROKER_USERNAME: gateway
+      AIPAP_BROKER_PASSWORD_FILE: /secrets/broker-password
+      AIPAP_OWNER_TOKEN_FILE: /secrets/owner-token
+      AIPAP_CA_CERT: /certs/ca.crt
+      AIPAP_DB_PATH: /data/gateway.sqlite
+      AIPAP_SIGNING_KEY_PATH: /data/keys/gateway-ed25519.pem
+      AIPAP_SIGNING_KID: ${AIPAP_SIGNING_KID:-gw_local#1}
+      AIPAP_OWNER_ID: ${AIPAP_OWNER_ID:-usr_owner_local}
+    volumes:
+      - certs:/certs:ro
+      - secrets:/secrets:ro
+      - gateway_data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/health >/dev/null || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  simulator:
+    profiles: ["simulator"]
+    build:
+      context: ..
+      dockerfile: simulator/Dockerfile
+    depends_on:
+      gateway:
+        condition: service_healthy
+    environment:
+      AIPAP_BROKER_URL: mqtts://mosquitto:8883
+      AIPAP_CA_CERT: /certs/ca.crt
+      AIPAP_PAIR_GATEWAY_URL: http://gateway:8080
+      AIPAP_OWNER_TOKEN_FILE: /secrets/owner-token
+      AIPAP_CREDENTIALS_FILE: /data/credentials.json
+      AIPAP_STATE_FILE: /data/feeder-state.json
+      AIPAP_DEVICE_NAME: ${AIPAP_DEVICE_NAME:-Virtual Feeder}
+    volumes:
+      - certs:/certs:ro
+      - secrets:/secrets:ro
+      - simulator_data:/data
+    restart: unless-stopped
+
+volumes:
+  certs:
+  secrets:
+  mosquitto_data:
+  gateway_data:
+  simulator_data:
