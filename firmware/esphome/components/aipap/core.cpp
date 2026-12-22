@@ -17,6 +17,7 @@ constexpr int64_t SCHEDULE_GRACE_S = 15 * 60;
 constexpr int64_t SAME_ENTRY_MIN_GAP_S = 3600;
 constexpr int64_t MAX_EXPIRY_AHEAD_S = 10 * 60;
 constexpr int64_t CLOCK_JUMP_S = 5;
+constexpr int64_t AHEAD_AFTER_RESTART_S = 3600;
 constexpr uint64_t EVENT_RESEND_MS = 60000;
 
 const char *reason_name(Reason reason) {
@@ -272,6 +273,48 @@ void Feeder::settle_() {
     this->finish_dispense_(Reason::INTERRUPTED);
 }
 
+// The clock was ahead before a restart and is right now: there was no jump to measure. Stored
+// times that lie ahead of it would block feeding until that date.
+void Feeder::drop_future_times_(int64_t now) {
+  auto ahead = [now](int64_t ts) { return ts - now > AHEAD_AFTER_RESTART_S; };
+  bool changed = false;
+  int64_t newest = 0;
+  for (const Record &record : this->state_.records) {
+    if (record.amount_g != 0 && ahead(record.ts))
+      newest = std::max(newest, record.ts);
+  }
+  for (Record &record : this->state_.records) {
+    if (record.amount_g == 0 || !ahead(record.ts))
+      continue;
+    // A record that was over when the newest one was made stays over. The others count for
+    // another full window.
+    if (newest - record.ts >= DAY_S)
+      record.amount_g = 0;
+    else
+      record.ts = now;
+    changed = true;
+  }
+  for (CommandSlot &slot : this->state_.commands) {
+    if (slot.id[0] != '\0' && ahead(slot.stored_ts)) {
+      slot.stored_ts = now;
+      changed = true;
+    }
+  }
+  bool schedule_ahead = ahead(this->state_.schedule_stored_at);
+  for (Entry &entry : this->state_.entries) {
+    if (ahead(entry.handled_ts)) {
+      entry.handled_ts = 0;
+      schedule_ahead = true;
+    }
+  }
+  if (schedule_ahead) {
+    this->state_.schedule_stored_at = now;  // meals that passed today are not caught up
+    changed = true;
+  }
+  if (changed)
+    this->persist_();
+}
+
 // Real elapsed time must not depend on the wall clock. While powered, a jump of the wall clock
 // (wrong NTP, a corrected RTC) is measured against the monotonic timer and every stored time
 // moves with it, so ages stay the same.
@@ -296,6 +339,8 @@ bool Feeder::sync_clock_(int64_t &now) {
       move(entry.handled_ts);
     move(this->state_.schedule_stored_at);
     this->persist_();
+  } else {
+    this->drop_future_times_(now);  // the first valid time since the restart
   }
   this->clock_based_ = true;
   this->base_wall_ = now;

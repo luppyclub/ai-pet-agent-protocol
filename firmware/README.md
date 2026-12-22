@@ -81,7 +81,9 @@ you have removed its cause, holding 15 s erases stored data.
 
 The device does not dispense until it knows the time. The DS3231 keeps it across power
 cuts; SNTP corrects it and writes it back. A large jump of the clock while the device is
-powered does not free the daily limit: see [DEVICES §8.2](../docs/DEVICES.md#82-amounts-and-limits).
+powered does not free the daily limit. If the clock was ahead and is right only after a
+restart, the schedule goes on from the current time: see
+[DEVICES §8.2](../docs/DEVICES.md#82-amounts-and-limits).
 
 ## Limits of this prototype
 
