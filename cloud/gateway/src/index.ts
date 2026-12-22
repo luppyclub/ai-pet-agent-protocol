@@ -36,6 +36,13 @@ async function main(): Promise<void> {
     signingKey,
     publicBrokerUrl: cfg.publicBrokerUrl,
     caCertPem,
+    ownerId: cfg.ownerId,
+    publicUrl: cfg.publicUrl,
+    onFeedRequestCreated: (notice) => {
+      console.log(
+        `[feed-request] pending id=${notice.request_id} device=${notice.device_id} amount_g=${notice.amount_g} expires_at=${notice.expires_at} code=${notice.confirm_code} url=${notice.confirm_url}`,
+      );
+    },
   });
 
   await new Promise<void>((resolve) => {

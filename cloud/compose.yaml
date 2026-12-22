@@ -56,6 +56,7 @@ services:
       AIPAP_SIGNING_KEY_PATH: /data/keys/gateway-ed25519.pem
       AIPAP_SIGNING_KID: ${AIPAP_SIGNING_KID:-gw_local#1}
       AIPAP_OWNER_ID: ${AIPAP_OWNER_ID:-usr_owner_local}
+      AIPAP_PUBLIC_URL: ${AIPAP_PUBLIC_URL:-}
     volumes:
       - certs:/certs:ro
       - secrets:/secrets:ro

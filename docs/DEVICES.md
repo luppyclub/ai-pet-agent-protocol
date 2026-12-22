@@ -1,6 +1,6 @@
 # AIPAP Device Profile 0.2
 
-Status: **Draft, `planned`**. A self-hosted reference gateway (`cloud/`) and virtual feeder simulator (`simulator/`) implement the feeder subset for local testing, and a [prototype feeder firmware](../firmware/README.md) has not been tested on real hardware. No Luppy service implements this profile yet. The JSON Schemas and examples are checked by `npm run validate`; that check does not exercise a real device.
+Status: **Draft, `planned`**. A self-hosted reference gateway (`cloud/`) and virtual feeder simulator (`simulator/`) implement the feeder subset, MCP tools, and human-confirmed feed requests for local testing ([DEMO.md](DEMO.md)), and a [prototype feeder firmware](../firmware/README.md) has not been tested on real hardware. No Luppy service implements this profile yet. The JSON Schemas and examples are checked by `npm run validate`; that check does not exercise a real device.
 
 The profile lets a pet feeder, fountain, litter box, scale, or tracker from any maker speak one open language: it keeps working without the internet, and an AI assistant or a temporary helper can use it within limits the device itself enforces. It is an optional addition to [AIPAP 0.1](../SPEC.md) and changes no 0.1 message.
 
@@ -177,8 +177,9 @@ The gateway holds grants; devices do not store them.
 | --- | --- |
 | `grant_id` | Identifier sent in commands |
 | `helper_id` | Who received access |
+| `principal_type` | `helper` (default) or `assistant` |
 | `device_ids` | Only these devices are visible |
-| `actions` | `read`, `feed` |
+| `actions` | `read`, `feed` (helpers); `read`, `feed_request` (assistants — never direct `feed`) |
 | `not_before`, `expires_at` | Validity window; `expires_at` is mandatory |
 | `revoked_at` | Set when the owner revokes |
 

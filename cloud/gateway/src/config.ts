@@ -9,6 +9,7 @@ export interface GatewayConfig {
   signingKid: string;
   brokerUrl: string;
   publicBrokerUrl: string;
+  publicUrl: string;
   brokerUsername: string;
   brokerPassword: string;
   caCertPath: string;
@@ -65,6 +66,7 @@ export function loadConfig(): GatewayConfig {
     signingKid: process.env.AIPAP_SIGNING_KID ?? "gw_local#1",
     brokerUrl,
     publicBrokerUrl: process.env.AIPAP_PUBLIC_BROKER_URL ?? brokerUrl,
+    publicUrl: (process.env.AIPAP_PUBLIC_URL ?? "").trim().replace(/\/$/, ""),
     brokerUsername,
     brokerPassword,
     caCertPath,
