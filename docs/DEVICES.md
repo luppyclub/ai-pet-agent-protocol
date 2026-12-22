@@ -1,6 +1,6 @@
 # AIPAP Device Profile 0.2
 
-Status: **Draft, `planned`**. A self-hosted reference gateway (`cloud/`) and virtual feeder simulator (`simulator/`) implement the feeder subset, MCP tools, and human-confirmed feed requests for local testing ([DEMO.md](DEMO.md)); no physical device, firmware, or Luppy service implements this profile yet. The JSON Schemas and examples are checked by `npm run validate`; that check does not exercise a real device.
+Status: **Draft, `planned`**. A self-hosted reference gateway (`cloud/`) and virtual feeder simulator (`simulator/`) implement the feeder subset, MCP tools, and human-confirmed feed requests for local testing ([DEMO.md](DEMO.md)), and a [prototype feeder firmware](../firmware/README.md) has not been tested on real hardware. No Luppy service implements this profile yet. The JSON Schemas and examples are checked by `npm run validate`; that check does not exercise a real device.
 
 The profile lets a pet feeder, fountain, litter box, scale, or tracker from any maker speak one open language: it keeps working without the internet, and an AI assistant or a temporary helper can use it within limits the device itself enforces. It is an optional addition to [AIPAP 0.1](../SPEC.md) and changes no 0.1 message.
 
@@ -215,6 +215,7 @@ The gateway stores an assistant's feeding request as pending and publishes a com
 - The amount is then rounded **down** to a multiple of `step_g`. If that is zero: `below_step`.
 - The daily limit covers any rolling 24 hours: everything counted in the last 24 hours plus the new amount MUST NOT exceed `daily_max_g`, else `daily_limit`. One exception keeps a daily schedule from blocking itself: when checking a scheduled entry, the previous run of that same entry is ignored if it is more than 22 hours old.
 - Before the motor starts, the device records the time and the rounded amount in non-volatile memory. That record counts in full even if dispensing fails. Records stamped later than the current time (after a clock correction) still count. If another record cannot be stored: `busy`.
+- A jump of the clock MUST NOT shorten the window. While the device is powered it MUST compare the clock with a timer that cannot jump, and when they disagree (a wrong NTP answer, a corrected clock) move its stored times by the difference, so that their age stays the same. This covers dispense records, the last run of each schedule entry, and how long command ids are kept. Time spent without power can only be measured by the battery-backed clock: a wrong time that first appears after a restart without such a reading cannot be detected.
 - With `sensing: "weight"` the event says `measurement: "weighed"` and `amount_g` is the measured amount; record the larger of the requested and measured amounts against the limit. Otherwise `measurement` is `calibrated`: an estimate from the owner's calibration, which the firmware MUST let the owner check and adjust on the device.
 - `dispensed` means food left the hopper. It does not mean the pet ate it.
 
@@ -236,7 +237,7 @@ Both send `config.changed` after they succeed.
 
 An entry is `entry_id`, a local `time` (`HH:MM`), and `amount_g`; it repeats every day. `timezone` is a [POSIX TZ string](https://pubs.opengroup.org/onlinepubs/9799919799/basedefs/V1_chap08.html).
 
-- Each entry runs at most once per local date. The device records that before the motor starts.
+- Each entry runs at most once per local date, and not again within an hour of its previous run, so that a clock correction around midnight cannot repeat it. The device records the run before the motor starts.
 - A time skipped by a daylight-saving change runs right after the gap; a repeated time runs the first time only.
 - If an entry could not start on time (power off, another dispense running), it runs when possible within 15 minutes. After that it is not caught up, and the device emits `feeder.skipped` with `missed` or `busy`. At most one such event is emitted per entry after an outage.
 - Times that passed before the schedule was stored are ignored.
@@ -245,6 +246,8 @@ An entry is `entry_id`, a local `time` (`HH:MM`), and `amount_g`; it repeats eve
 ### 8.5 Failed and interrupted dispensing
 
 If a dispense does not finish (jam, motor, empty hopper, sensor), the device stops the motor, sets `fault` where the cause persists, emits `feeder.failed`, and sends a `failed` reply for a command. It does not retry by itself, and a failed schedule entry counts as run for that date.
+
+The motor MUST stop within a bounded time even if the main program is blocked, for example by a firmware update. A device that had to stop it this way no longer knows how much came out: it ends the dispense as interrupted, emits `feeder.failed` with `reason: "interrupted"` and `dispensed_g: null`, sends a `failed` reply for a command, does not set `fault`, and does not run that command or entry again. The requested amount stays counted.
 
 If power is lost while the motor runs, after restart the device does not run that command or entry again. It emits `feeder.failed` with `reason: "interrupted"` and `dispensed_g: null`, and stores a `failed` reply for the command.
 

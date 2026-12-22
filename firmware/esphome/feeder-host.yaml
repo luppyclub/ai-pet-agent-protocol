@@ -1,0 +1,103 @@
+# The feeder logic on Linux, without hardware and without a broker (ESPHome has no MQTT
+# client on host). The motor and the dispense sensor are simulated, a script sends a few
+# commands, and every message the device would publish is printed.
+#
+#   esphome run firmware/esphome/feeder-host.yaml
+
+esphome:
+  name: aipap-feeder-host
+  min_version: 2026.12.2
+  on_boot:
+    priority: -100
+    then:
+      - script.execute: demo
+
+host:
+
+logger:
+  level: INFO
+  tx_buffer_size: 4096
+
+external_components:
+  - source:
+      type: local
+      path: components
+
+time:
+  - platform: host
+    id: clock_time
+
+globals:
+  - id: motor_running
+    type: bool
+    initial_value: "false"
+  - id: demo_feed
+    type: std::string
+
+output:
+  - platform: template
+    id: motor
+    type: binary
+    write_action:
+      - lambda: |-
+          id(motor_running) = state;
+
+binary_sensor:
+  - platform: template
+    id: dispense_sensor
+
+# The simulated hopper: one pulse every 200 ms while the motor runs.
+interval:
+  - interval: 200ms
+    then:
+      - if:
+          condition:
+            lambda: return id(motor_running);
+          then:
+            - binary_sensor.template.publish:
+                id: dispense_sensor
+                state: true
+            - binary_sensor.template.publish:
+                id: dispense_sensor
+                state: false
+
+aipap:
+  id: feeder
+  device_id: dev_hostExample01
+  manufacturer: Example Maker
+  model: Host Feeder
+  time_id: clock_time
+  motor_output: motor
+  dispense_sensor: dispense_sensor
+  step_g: 5
+  ceiling:
+    portion_max_g: 60
+    daily_max_g: 200
+
+script:
+  - id: demo
+    then:
+      - delay: 1s
+      - lambda: |-
+          const int64_t now = id(clock_time).utcnow().timestamp;
+          const std::string suffix = std::to_string(now);
+          auto command = [&](const std::string &name, const char *type, const char *params) {
+            return std::string(R"({"aipap_version":"0.2","device_id":"dev_hostExample01","command_id":"cmd_)") + name +
+                   "_" + suffix + R"(","type":")" + type + R"(","actor":{"type":"owner","id":"usr_example_owner"},)" +
+                   R"("issued_at":")" + aipap::format_timestamp(now) + R"(","expires_at":")" +
+                   aipap::format_timestamp(now + 60) + R"(","params":)" + params + "}";
+          };
+          id(feeder).receive_command(
+              command("limits", "feeder.set_limits", R"({"portion_max_g":40,"daily_max_g":120})"));
+          id(demo_feed) = command("feed", "feeder.feed", R"({"amount_g":20})");
+          id(feeder).receive_command(id(demo_feed));
+      - delay: 3s
+      - lambda: |-
+          ESP_LOGI("demo", "the same command again: the stored reply, no second dispense");
+          id(feeder).receive_command(id(demo_feed));
+          std::string over = id(demo_feed);
+          over.replace(over.find("cmd_feed_"), 9, "cmd_over_");
+          over.replace(over.find(":20}"), 4, ":50}");
+          ESP_LOGI("demo", "more than the portion limit");
+          id(feeder).receive_command(over);
+          ESP_LOGI("demo", "done");

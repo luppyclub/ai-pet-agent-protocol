@@ -1,0 +1,152 @@
+# A self-made feeder on an ESP32: a geared motor turns a pocket wheel or an auger, a switch
+# or an optical sensor gives one pulse per portion step, and a DS3231 module with a coin
+# cell keeps the time. PROTOTYPE: not tested on real hardware. Never make it the only source
+# of food for a pet. See ../README.md before wiring or flashing.
+#
+# Copy secrets.example.yaml to secrets.yaml, fill it in, then:
+#   esphome run firmware/esphome/feeder-esp32.yaml
+
+substitutions:
+  motor_pin: GPIO26 # to a motor driver or MOSFET module, never to the motor itself
+  dispense_pin: GPIO27 # pulses to ground
+  button_pin: GPIO32 # button to ground
+  sda_pin: GPIO21
+  scl_pin: GPIO22
+  step_g: "5" # grams per pulse; weigh your own and adjust on the web page
+  portion_ceiling_g: "60" # fixed in firmware, no command can raise it
+  daily_ceiling_g: "200"
+
+esphome:
+  name: aipap-feeder
+  min_version: 2026.12.2
+  on_boot:
+    then:
+      - ds3231.read_time: rtc_time
+
+esp32:
+  board: esp32dev
+  framework:
+    type: esp-idf
+
+logger:
+
+external_components:
+  - source:
+      type: local
+      path: components
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  reboot_timeout: 0s # the schedule runs without a network
+
+mqtt:
+  broker: !secret mqtt_broker
+  port: 8883
+  client_id: !secret device_id
+  username: !secret device_id
+  password: !secret mqtt_password
+  certificate_authority: !secret mqtt_ca_certificate
+  clean_session: true
+  keepalive: 30s
+  discovery: false
+  topic_prefix: null
+  log_topic: null
+  reboot_timeout: 0s
+
+# Firmware updates and the calibration page, both only with a password.
+ota:
+  - platform: esphome
+    password: !secret ota_password
+
+web_server:
+  auth:
+    type: digest
+    username: !secret web_username
+    password: !secret web_password
+
+i2c:
+  sda: ${sda_pin}
+  scl: ${scl_pin}
+
+ds3231:
+
+time:
+  - platform: ds3231
+    id: rtc_time
+  - platform: sntp
+    id: network_time
+    on_time_sync:
+      then:
+        - ds3231.write_time: rtc_time
+
+output:
+  - platform: gpio
+    id: motor
+    pin: ${motor_pin}
+
+binary_sensor:
+  - platform: gpio
+    id: dispense_sensor
+    pin:
+      number: ${dispense_pin}
+      mode: INPUT_PULLUP
+      inverted: true
+    filters:
+      - delayed_on: 10ms
+      - delayed_off: 10ms
+  # Short press: one portion within the limits. Hold 3 s: clear a jam after you removed it.
+  # Hold 15 s: erase everything (keys stay in the firmware; pair again with a new device_id).
+  - platform: gpio
+    id: button_input
+    pin:
+      number: ${button_pin}
+      mode: INPUT_PULLUP
+      inverted: true
+    filters:
+      - delayed_on: 30ms
+    on_click:
+      - min_length: 50ms
+        max_length: 1s
+        then:
+          - lambda: id(feeder).button_feed();
+      - min_length: 3s
+        max_length: 8s
+        then:
+          - lambda: id(feeder).clear_fault();
+      - min_length: 15s
+        max_length: 30s
+        then:
+          - button.press: erase_all
+
+button:
+  - platform: factory_reset
+    id: erase_all
+    internal: true
+
+number:
+  - platform: template
+    name: Grams per pulse
+    entity_category: config
+    min_value: 1
+    max_value: ${portion_ceiling_g}
+    step: 1
+    update_interval: 10s
+    lambda: return id(feeder).step_g();
+    set_action:
+      - lambda: id(feeder).set_step_g(static_cast<uint16_t>(x));
+
+aipap:
+  id: feeder
+  device_id: !secret device_id
+  manufacturer: Example Maker
+  model: DIY ESP32 Feeder
+  time_id: rtc_time
+  motor_output: motor
+  dispense_sensor: dispense_sensor
+  step_g: ${step_g}
+  ceiling:
+    portion_max_g: ${portion_ceiling_g}
+    daily_max_g: ${daily_ceiling_g}
+  button_portion_g: 10
+  pulse_timeout: 5s

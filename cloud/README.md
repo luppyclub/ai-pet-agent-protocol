@@ -1,6 +1,6 @@
 # Self-hosted AIPAP Cloud & Virtual Feeder
 
-Status: **Draft reference implementation (`planned` protocol 0.2)**. Runs locally for testing the [AIPAP Device Profile 0.2](../docs/DEVICES.md) without hardware. Not deployed to any Luppy server, and no physical device firmware is included yet. See the [10-minute demo](../docs/DEMO.md) to try the cloud, virtual feeder, and MCP assistant end to end.
+Status: **Draft reference implementation (`planned` protocol 0.2)**. Runs locally for testing the [AIPAP Device Profile 0.2](../docs/DEVICES.md) without hardware. Not deployed to any Luppy server, and the [prototype feeder firmware](../firmware/README.md) has not been run against it. See the [10-minute demo](../docs/DEMO.md) to try the cloud, virtual feeder, and MCP assistant end to end.
 
 ## What is included
 
