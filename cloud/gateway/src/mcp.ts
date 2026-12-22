@@ -1,0 +1,313 @@
+import type { IncomingMessage, ServerResponse } from "node:http";
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
+import { z } from "zod";
+import { Authenticator, canAccessDevice, hasAction, type Principal } from "./auth.js";
+import { randomId, randomSecret, sha256Hex } from "./crypto.js";
+import type { DeviceRow, GatewayDatabase } from "./db.js";
+import { formatUtcTimestamp } from "./mqtt.js";
+
+const MESSAGE_ID_RE = /^[A-Za-z0-9_-]{8,64}$/;
+const UTC_TIMESTAMP_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})Z$/;
+const DEFAULT_FEED_REQUEST_TTL_S = 300;
+const MIN_FEED_REQUEST_TTL_S = 30;
+const MAX_FEED_REQUEST_TTL_S = 600;
+const MAX_FEED_AMOUNT_G = 10_000;
+
+export interface FeedRequestCreatedNotice {
+  request_id: string;
+  device_id: string;
+  amount_g: number;
+  assistant_id: string;
+  expires_at: string;
+  confirm_url: string;
+  confirm_code: string;
+}
+
+export interface McpHandlerOptions {
+  db: GatewayDatabase;
+  auth: Authenticator;
+  publicUrl?: string;
+  now: () => number;
+  onFeedRequestCreated?: (notice: FeedRequestCreatedNotice) => void;
+}
+
+function parseStrictUtcTimestamp(value: string): string | null {
+  if (!UTC_TIMESTAMP_RE.test(value)) return null;
+  const ms = Date.parse(value);
+  if (Number.isNaN(ms)) return null;
+  if (formatUtcTimestamp(ms) !== value) return null;
+  return value;
+}
+
+/**
+ * §9 & SPEC §18: Never expose tracker.position to assistants via MCP.
+ */
+function sanitizeStateForAssistant(state: unknown): unknown {
+  if (!state || typeof state !== "object") return state;
+  const copy = structuredClone(state) as Record<string, unknown>;
+  if (copy.tracker && typeof copy.tracker === "object") {
+    (copy.tracker as Record<string, unknown>).position = null;
+  }
+  return copy;
+}
+
+function formatDeviceForAssistant(row: DeviceRow): Record<string, unknown> {
+  const description = row.description_json ? (JSON.parse(row.description_json) as Record<string, unknown>) : null;
+  const rawState = row.state_json ? JSON.parse(row.state_json) : null;
+  const capabilities =
+    description && typeof description.capabilities === "object" && description.capabilities !== null
+      ? Object.keys(description.capabilities)
+      : [];
+  return {
+    device_id: row.device_id,
+    name: row.name,
+    availability: row.availability,
+    capabilities,
+    description,
+    state: sanitizeStateForAssistant(rawState),
+    updated_at: row.updated_at,
+  };
+}
+
+function jsonText(payload: unknown) {
+  return {
+    content: [{ type: "text" as const, text: JSON.stringify(payload, null, 2) }],
+  };
+}
+
+function toolError(code: string, message: string) {
+  return {
+    isError: true,
+    content: [{ type: "text" as const, text: JSON.stringify({ error: { code, message } }) }],
+  };
+}
+
+export function createAipapMcpServer(options: {
+  principal: Principal;
+  authHeader: string | undefined;
+  db: GatewayDatabase;
+  auth: Authenticator;
+  publicUrl?: string;
+  now: () => number;
+  onFeedRequestCreated?: (notice: FeedRequestCreatedNotice) => void;
+}): McpServer {
+  const { authHeader, db, auth, publicUrl, now, onFeedRequestCreated } = options;
+  const baseUrl = publicUrl ? publicUrl.replace(/\/$/, "") : "";
+
+  const recheckAuth = (): Principal | null => auth.authenticate(authHeader);
+
+  const server = new McpServer(
+    { name: "aipap-gateway", version: "0.2.0" },
+    { capabilities: { tools: {} }, maxToolInputElements: 64 },
+  );
+
+  // Tool 1: devices_list (read-only)
+  server.registerTool(
+    "devices_list",
+    {
+      title: "List pet devices",
+      description: "List pet devices accessible to this token (read-only; location fields are omitted).",
+      inputSchema: {},
+      annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+    },
+    async () => {
+      const current = recheckAuth();
+      if (!current) return toolError("unauthorized", "Valid bearer token required");
+      if (!hasAction(current, "read")) return toolError("forbidden", "Read action required");
+      const rows = current.role === "owner" ? db.listDevices() : db.listDevices(current.device_ids);
+      return jsonText({ devices: rows.map(formatDeviceForAssistant) });
+    },
+  );
+
+  // Tool 2: device_status (read-only)
+  server.registerTool(
+    "device_status",
+    {
+      title: "Get pet device status",
+      description: "Return description, latest state, and availability for one device (location fields are omitted).",
+      inputSchema: {
+        device_id: z.string().regex(MESSAGE_ID_RE).describe("Opaque device identifier"),
+      },
+      annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+    },
+    async ({ device_id }) => {
+      const current = recheckAuth();
+      if (!current) return toolError("unauthorized", "Valid bearer token required");
+      if (!hasAction(current, "read")) return toolError("forbidden", "Read action required");
+      if (!canAccessDevice(current, device_id)) return toolError("not_found", "Device not found");
+      const row = db.getDevice(device_id);
+      if (!row) return toolError("not_found", "Device not found");
+      return jsonText(formatDeviceForAssistant(row));
+    },
+  );
+
+  // Tool 3: events_list (read-only)
+  server.registerTool(
+    "events_list",
+    {
+      title: "List pet device events",
+      description:
+        "List stored events ordered by seq (tracker.zone events are omitted). Note: feeder.dispensed means food left the hopper, not that the pet ate it.",
+      inputSchema: {
+        device_id: z.string().regex(MESSAGE_ID_RE).describe("Opaque device identifier"),
+        since_seq: z.number().int().min(0).optional().describe("Return events with seq greater than this value"),
+        since: z
+          .string()
+          .regex(UTC_TIMESTAMP_RE)
+          .optional()
+          .describe("Optional UTC lower bound on occurred_at (YYYY-MM-DDTHH:MM:SSZ)"),
+        type: z.string().min(1).max(64).optional().describe("Optional exact event type filter, e.g. feeder.dispensed"),
+        limit: z.number().int().min(1).max(500).optional().describe("Maximum events to return (default 100)"),
+      },
+      annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+    },
+    async ({ device_id, since_seq, since, type, limit }) => {
+      const current = recheckAuth();
+      if (!current) return toolError("unauthorized", "Valid bearer token required");
+      if (!hasAction(current, "read")) return toolError("forbidden", "Read action required");
+      if (!canAccessDevice(current, device_id)) return toolError("not_found", "Device not found");
+      const device = db.getDevice(device_id);
+      if (!device) return toolError("not_found", "Device not found");
+
+      let sinceIso: string | undefined;
+      if (since !== undefined) {
+        const parsed = parseStrictUtcTimestamp(since);
+        if (!parsed) return toolError("invalid", "since must be a valid UTC timestamp (YYYY-MM-DDTHH:MM:SSZ)");
+        sinceIso = parsed;
+      }
+
+      const rows = db.listEvents(device_id, since_seq ?? 0, limit ?? 100, true, sinceIso, type);
+      return jsonText({
+        device_id,
+        events: rows.map((r) => JSON.parse(r.payload_json)),
+      });
+    },
+  );
+
+  // Tool 4: feed_request (creates a pending request; never dispenses directly)
+  server.registerTool(
+    "feed_request",
+    {
+      title: "Request a feed (requires human confirmation)",
+      description:
+        "Create a pending feeding request. This does NOT dispense food or change limits/schedule/access. A human must confirm it via the gateway page or one-time code before any command is sent.",
+      inputSchema: {
+        device_id: z.string().regex(MESSAGE_ID_RE).describe("Opaque feeder device identifier"),
+        amount_g: z
+          .number()
+          .int()
+          .min(1)
+          .max(MAX_FEED_AMOUNT_G)
+          .describe("Requested portion in whole grams (checked by device limits on execution)"),
+        reason: z.string().max(200).optional().describe("Optional short note shown to the human reviewer"),
+        expires_in_s: z
+          .number()
+          .int()
+          .min(MIN_FEED_REQUEST_TTL_S)
+          .max(MAX_FEED_REQUEST_TTL_S)
+          .optional()
+          .describe("Seconds until the pending request expires (30-600, default 300)"),
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+    },
+    async ({ device_id, amount_g, reason, expires_in_s }) => {
+      const current = recheckAuth();
+      if (!current) return toolError("unauthorized", "Valid bearer token required");
+      if (!hasAction(current, "feed_request")) {
+        return toolError("forbidden", "feed_request action required (read-only tokens cannot create feed requests)");
+      }
+      if (!canAccessDevice(current, device_id)) return toolError("not_found", "Device not found");
+      const device = db.getDevice(device_id);
+      if (!device) return toolError("not_found", "Device not found");
+
+      const nowMs = now();
+      const ttlS = expires_in_s ?? DEFAULT_FEED_REQUEST_TTL_S;
+      let expiresAtMs = nowMs + ttlS * 1000;
+      if (current.role !== "owner") {
+        expiresAtMs = Math.min(expiresAtMs, current.expires_at_ms);
+        if (expiresAtMs <= nowMs) {
+          return toolError("unauthorized", "Grant expired");
+        }
+      }
+
+      const requestId = randomId("freq", 12);
+      const confirmCode = randomSecret(12); // 96 bits of entropy; stored only as SHA-256 hash
+      const createdAt = formatUtcTimestamp(nowMs);
+      const expiresAt = formatUtcTimestamp(expiresAtMs);
+      const assistantId = current.role === "assistant" ? current.id : "agt_mcp_assistant";
+      const grantId = current.role === "assistant" ? current.grant_id : null;
+      const trimmedReason = reason?.trim() ? reason.trim() : null;
+      const confirmPath = `/confirm/${requestId}`;
+      const confirmUrl = `${baseUrl}${confirmPath}`;
+
+      db.createFeedRequest({
+        request_id: requestId,
+        device_id,
+        amount_g,
+        reason: trimmedReason,
+        assistant_id: assistantId,
+        grant_id: grantId,
+        confirm_code_hash: sha256Hex(confirmCode),
+        created_at: createdAt,
+        expires_at: expiresAt,
+      });
+
+      onFeedRequestCreated?.({
+        request_id: requestId,
+        device_id,
+        amount_g,
+        assistant_id: assistantId,
+        expires_at: expiresAt,
+        confirm_url: confirmUrl,
+        confirm_code: confirmCode,
+      });
+
+      // Never return confirm_code to the assistant; only a human channel receives it.
+      return jsonText({
+        status: "pending_confirmation",
+        request_id: requestId,
+        device_id,
+        amount_g,
+        expires_at: expiresAt,
+        confirm_url: confirmUrl,
+        message:
+          "No food has been dispensed. A human must confirm this request in the gateway before a command is sent to the device.",
+      });
+    },
+  );
+
+  return server;
+}
+
+export async function handleMcpPostRequest(params: {
+  req: IncomingMessage;
+  res: ServerResponse;
+  parsedBody: unknown;
+  principal: Principal;
+  options: McpHandlerOptions;
+}): Promise<void> {
+  const { req, res, parsedBody, principal, options } = params;
+  const server = createAipapMcpServer({
+    principal,
+    authHeader: req.headers.authorization,
+    db: options.db,
+    auth: options.auth,
+    publicUrl: options.publicUrl,
+    now: options.now,
+    onFeedRequestCreated: options.onFeedRequestCreated,
+  });
+
+  const transport = new StreamableHTTPServerTransport({
+    sessionIdGenerator: undefined,
+    enableJsonResponse: true,
+  });
+
+  res.on("close", () => {
+    void transport.close();
+    void server.close();
+  });
+
+  await server.connect(transport);
+  await transport.handleRequest(req, res, parsedBody);
+}

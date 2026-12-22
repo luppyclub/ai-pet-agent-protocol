@@ -1,6 +1,6 @@
 # Self-hosted AIPAP Cloud & Virtual Feeder
 
-Status: **Draft reference implementation (`planned` protocol 0.2)**. Runs locally for testing the [AIPAP Device Profile 0.2](../docs/DEVICES.md) without hardware. Not deployed to any Luppy server, and no physical device firmware is included yet. Assistant confirmation requests and MCP tools are `planned`.
+Status: **Draft reference implementation (`planned` protocol 0.2)**. Runs locally for testing the [AIPAP Device Profile 0.2](../docs/DEVICES.md) without hardware. Not deployed to any Luppy server, and no physical device firmware is included yet. See the [10-minute demo](../docs/DEMO.md) to try the cloud, virtual feeder, and MCP assistant end to end.
 
 ## What is included
 
@@ -58,9 +58,17 @@ All endpoints except `GET /health` and `GET /v1/keys/{kid}` require `Authorizati
 | `GET /v1/devices/{id}/care-events` | Owner | Signed `feeding` care events (created only when exactly one pet is assigned) |
 | `POST /v1/devices/{id}/commands` | Owner, Helper | Publish a command (`actor` is always derived from the bearer token) |
 | `GET /v1/devices/{id}/commands/{cmdId}` | Owner, Helper | Command status and device reply |
-| `POST /v1/grants` | Owner | Create a temporary helper grant (`helper_id`, `device_ids`, `actions`, `expires_at`) |
+| `POST /v1/grants` | Owner | Create a temporary helper (`read`/`feed`) or assistant (`read`/`feed_request`) grant (`principal_type`, `helper_id`, `device_ids`, `actions`, `expires_at`) |
 | `GET /v1/grants` | Owner | List grants (token hashes are never returned) |
-| `DELETE /v1/grants/{grantId}` | Owner | Immediately revoke a helper grant |
+| `DELETE /v1/grants/{grantId}` | Owner | Immediately revoke a helper or assistant grant |
+| `POST /mcp` | Owner, Helper, Assistant | Stateless MCP Streamable HTTP endpoint exposing `devices_list`, `device_status`, `events_list`, and `feed_request` |
+| `GET /v1/feed-requests` | Owner, Helper (`feed`) | List pending and past assistant feed requests (code hashes are never returned) |
+| `GET /v1/feed-requests/{id}` | Owner, Helper (`feed`) | Inspect one assistant feed request |
+| `POST /v1/feed-requests/{id}/confirm` | Owner, Helper (`feed`), or one-time code | Approve a pending feed request once; publishes a single `feeder.feed` command marked `actor: assistant` |
+| `POST /v1/feed-requests/{id}/deny` | Owner, Helper (`feed`), or one-time code | Deny a pending feed request |
+| `GET / POST /confirm/{id}` | Human (token or one-time code) | Browser confirmation page for a pending assistant feed request |
+
+MCP cannot change limits, schedules, devices, or grants. Read-only tokens cannot call `feed_request`. Confirmation is single-use and the one-time code is never returned to the MCP client (it is logged by the gateway for operator use). See [`docs/DEMO.md`](../docs/DEMO.md) for a step-by-step walkthrough.
 
 ### Try it (with `cloud/compose.localhost.yaml` enabled)
 

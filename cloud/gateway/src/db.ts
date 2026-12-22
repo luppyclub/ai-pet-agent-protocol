@@ -1,6 +1,7 @@
 import { mkdirSync } from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { constantTimeHexEqual } from "./crypto.js";
 
 export interface DeviceRow {
   device_id: string;
@@ -40,6 +41,7 @@ export interface CommandRow {
 export interface GrantRow {
   grant_id: string;
   helper_id: string;
+  principal_type: string;
   token_hash: string;
   device_ids_json: string;
   actions_json: string;
@@ -48,6 +50,38 @@ export interface GrantRow {
   revoked_at: string | null;
   created_at: string;
 }
+
+export interface FeedRequestRow {
+  request_id: string;
+  device_id: string;
+  amount_g: number;
+  reason: string | null;
+  assistant_id: string;
+  grant_id: string | null;
+  status: "pending" | "confirmed" | "denied" | "expired";
+  confirm_code_hash: string | null;
+  created_at: string;
+  expires_at: string;
+  confirmed_at: string | null;
+  denied_at: string | null;
+  confirmed_by_json: string | null;
+  command_id: string | null;
+}
+
+export type ConfirmFeedRequestResult =
+  | { outcome: "confirmed"; request: FeedRequestRow }
+  | { outcome: "not_found" }
+  | { outcome: "already_handled"; status: string }
+  | { outcome: "expired" }
+  | { outcome: "invalid_code" }
+  | { outcome: "grant_inactive" };
+
+export type DenyFeedRequestResult =
+  | { outcome: "denied"; request: FeedRequestRow }
+  | { outcome: "not_found" }
+  | { outcome: "already_handled"; status: string }
+  | { outcome: "expired" }
+  | { outcome: "invalid_code" };
 
 export interface CareEventRow {
   event_id: string;
@@ -114,6 +148,7 @@ export class GatewayDatabase {
       CREATE TABLE IF NOT EXISTS grants (
         grant_id TEXT PRIMARY KEY,
         helper_id TEXT NOT NULL,
+        principal_type TEXT NOT NULL DEFAULT 'helper',
         token_hash TEXT NOT NULL UNIQUE,
         device_ids_json TEXT NOT NULL,
         actions_json TEXT NOT NULL,
@@ -121,6 +156,24 @@ export class GatewayDatabase {
         expires_at TEXT NOT NULL,
         revoked_at TEXT,
         created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS feed_requests (
+        request_id TEXT PRIMARY KEY,
+        device_id TEXT NOT NULL,
+        amount_g INTEGER NOT NULL,
+        reason TEXT,
+        assistant_id TEXT NOT NULL,
+        grant_id TEXT,
+        status TEXT NOT NULL DEFAULT 'pending',
+        confirm_code_hash TEXT,
+        created_at TEXT NOT NULL,
+        expires_at TEXT NOT NULL,
+        confirmed_at TEXT,
+        denied_at TEXT,
+        confirmed_by_json TEXT,
+        command_id TEXT,
+        FOREIGN KEY (device_id) REFERENCES devices(device_id)
       );
 
       CREATE TABLE IF NOT EXISTS care_events (
@@ -133,6 +186,12 @@ export class GatewayDatabase {
         FOREIGN KEY (device_id) REFERENCES devices(device_id)
       );
     `);
+
+    // Upgrade existing grants tables created before principal_type was added.
+    const grantCols = this.db.prepare("PRAGMA table_info(grants)").all() as Array<{ name: string }>;
+    if (!grantCols.some((c) => c.name === "principal_type")) {
+      this.db.exec("ALTER TABLE grants ADD COLUMN principal_type TEXT NOT NULL DEFAULT 'helper';");
+    }
   }
 
   createDevice(deviceId: string, name: string, nowIso: string): void {
@@ -276,20 +335,34 @@ export class GatewayDatabase {
     );
   }
 
-  listEvents(deviceId: string, sinceSeq = 0, limit = 100, excludeLocation = false): EventRow[] {
+  listEvents(
+    deviceId: string,
+    sinceSeq = 0,
+    limit = 100,
+    excludeLocation = false,
+    sinceIso?: string,
+    eventType?: string,
+  ): EventRow[] {
     const clamped = Math.max(1, Math.min(limit, 500));
+    const clauses = ["device_id = ?", "seq > ?"];
+    const params: Array<string | number> = [deviceId, sinceSeq];
     if (excludeLocation) {
-      return this.db
-        .prepare(
-          `SELECT * FROM events WHERE device_id = ? AND seq > ? AND type != 'tracker.zone' ORDER BY seq ASC LIMIT ?`,
-        )
-        .all(deviceId, sinceSeq, clamped) as unknown as EventRow[];
+      clauses.push("type != 'tracker.zone'");
     }
+    if (sinceIso) {
+      clauses.push("occurred_at IS NOT NULL AND occurred_at >= ?");
+      params.push(sinceIso);
+    }
+    if (eventType) {
+      clauses.push("type = ?");
+      params.push(eventType);
+    }
+    params.push(clamped);
     return this.db
       .prepare(
-        `SELECT * FROM events WHERE device_id = ? AND seq > ? ORDER BY seq ASC LIMIT ?`,
+        `SELECT * FROM events WHERE ${clauses.join(" AND ")} ORDER BY seq ASC LIMIT ?`,
       )
-      .all(deviceId, sinceSeq, clamped) as unknown as EventRow[];
+      .all(...params) as unknown as EventRow[];
   }
 
   insertCareEvent(
@@ -361,6 +434,7 @@ export class GatewayDatabase {
   createGrant(grant: {
     grant_id: string;
     helper_id: string;
+    principal_type?: "helper" | "assistant";
     token_hash: string;
     device_ids: string[];
     actions: string[];
@@ -371,12 +445,13 @@ export class GatewayDatabase {
     this.db
       .prepare(
         `INSERT INTO grants
-         (grant_id, helper_id, token_hash, device_ids_json, actions_json, not_before, expires_at, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+         (grant_id, helper_id, principal_type, token_hash, device_ids_json, actions_json, not_before, expires_at, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         grant.grant_id,
         grant.helper_id,
+        grant.principal_type ?? "helper",
         grant.token_hash,
         JSON.stringify(grant.device_ids),
         JSON.stringify(grant.actions),
@@ -409,6 +484,230 @@ export class GatewayDatabase {
       .prepare(`UPDATE grants SET revoked_at = ? WHERE grant_id = ? AND revoked_at IS NULL`)
       .run(nowIso, grantId);
     return Number(res.changes) > 0;
+  }
+
+  createFeedRequest(req: {
+    request_id: string;
+    device_id: string;
+    amount_g: number;
+    reason: string | null;
+    assistant_id: string;
+    grant_id: string | null;
+    confirm_code_hash: string;
+    created_at: string;
+    expires_at: string;
+  }): void {
+    this.db
+      .prepare(
+        `INSERT INTO feed_requests
+         (request_id, device_id, amount_g, reason, assistant_id, grant_id, status, confirm_code_hash, created_at, expires_at)
+         VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)`,
+      )
+      .run(
+        req.request_id,
+        req.device_id,
+        req.amount_g,
+        req.reason,
+        req.assistant_id,
+        req.grant_id,
+        req.confirm_code_hash,
+        req.created_at,
+        req.expires_at,
+      );
+  }
+
+  getFeedRequest(requestId: string): FeedRequestRow | undefined {
+    return this.db
+      .prepare(`SELECT * FROM feed_requests WHERE request_id = ?`)
+      .get(requestId) as FeedRequestRow | undefined;
+  }
+
+  listFeedRequests(allowedDeviceIds?: string[], statusFilter?: string): FeedRequestRow[] {
+    const clauses: string[] = [];
+    const params: string[] = [];
+    if (allowedDeviceIds !== undefined) {
+      if (allowedDeviceIds.length === 0) return [];
+      clauses.push(`device_id IN (${allowedDeviceIds.map(() => "?").join(",")})`);
+      params.push(...allowedDeviceIds);
+    }
+    if (statusFilter) {
+      clauses.push("status = ?");
+      params.push(statusFilter);
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+    return this.db
+      .prepare(`SELECT * FROM feed_requests ${where} ORDER BY created_at DESC LIMIT 100`)
+      .all(...params) as unknown as FeedRequestRow[];
+  }
+
+  /**
+   * Atomically transitions a pending feed request to confirmed, clears its one-time code hash,
+   * and records the resulting command row so one confirmation produces at most one command_id.
+   */
+  confirmFeedRequest(params: {
+    requestId: string;
+    nowMs: number;
+    nowIso: string;
+    expectedCodeHash?: string;
+    buildCommand: (row: FeedRequestRow) => {
+      command_id: string;
+      type: string;
+      actor_type: string;
+      actor_id: string;
+      grant_id: string | null;
+      confirmed_by_json: string;
+      payload_json: string;
+      issued_at: string;
+      expires_at: string;
+    } | null;
+  }): ConfirmFeedRequestResult {
+    this.db.exec("BEGIN IMMEDIATE;");
+    try {
+      const row = this.db
+        .prepare(`SELECT * FROM feed_requests WHERE request_id = ?`)
+        .get(params.requestId) as FeedRequestRow | undefined;
+      if (!row) {
+        this.db.exec("ROLLBACK;");
+        return { outcome: "not_found" };
+      }
+      if (row.status !== "pending") {
+        this.db.exec("ROLLBACK;");
+        return { outcome: "already_handled", status: row.status };
+      }
+      const expiresMs = Date.parse(row.expires_at);
+      if (Number.isNaN(expiresMs) || params.nowMs >= expiresMs) {
+        this.db
+          .prepare(`UPDATE feed_requests SET status = 'expired', confirm_code_hash = NULL WHERE request_id = ?`)
+          .run(row.request_id);
+        this.db.exec("COMMIT;");
+        return { outcome: "expired" };
+      }
+      if (params.expectedCodeHash !== undefined) {
+        if (
+          !row.confirm_code_hash ||
+          !constantTimeHexEqual(params.expectedCodeHash, row.confirm_code_hash)
+        ) {
+          this.db.exec("ROLLBACK;");
+          return { outcome: "invalid_code" };
+        }
+      }
+      if (row.grant_id !== null) {
+        const grant = this.db
+          .prepare(`SELECT * FROM grants WHERE grant_id = ?`)
+          .get(row.grant_id) as GrantRow | undefined;
+        if (
+          !grant ||
+          grant.revoked_at !== null ||
+          params.nowMs < Date.parse(grant.not_before) ||
+          params.nowMs >= Date.parse(grant.expires_at)
+        ) {
+          this.db.exec("ROLLBACK;");
+          return { outcome: "grant_inactive" };
+        }
+      }
+      const device = this.db
+        .prepare(`SELECT device_id FROM devices WHERE device_id = ? AND unpaired_at IS NULL`)
+        .get(row.device_id) as { device_id: string } | undefined;
+      if (!device) {
+        this.db.exec("ROLLBACK;");
+        return { outcome: "not_found" };
+      }
+
+      const cmd = params.buildCommand(row);
+      if (!cmd) {
+        this.db.exec("ROLLBACK;");
+        return { outcome: "grant_inactive" };
+      }
+
+      this.db
+        .prepare(
+          `INSERT INTO commands
+           (command_id, device_id, type, actor_type, actor_id, grant_id, payload_json, issued_at, expires_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          cmd.command_id,
+          row.device_id,
+          cmd.type,
+          cmd.actor_type,
+          cmd.actor_id,
+          cmd.grant_id,
+          cmd.payload_json,
+          cmd.issued_at,
+          cmd.expires_at,
+        );
+
+      this.db
+        .prepare(
+          `UPDATE feed_requests
+           SET status = 'confirmed', confirm_code_hash = NULL, confirmed_at = ?, confirmed_by_json = ?, command_id = ?
+           WHERE request_id = ? AND status = 'pending'`,
+        )
+        .run(params.nowIso, cmd.confirmed_by_json, cmd.command_id, row.request_id);
+
+      const updated = this.db
+        .prepare(`SELECT * FROM feed_requests WHERE request_id = ?`)
+        .get(row.request_id) as unknown as FeedRequestRow;
+      this.db.exec("COMMIT;");
+      return { outcome: "confirmed", request: updated };
+    } catch (error) {
+      this.db.exec("ROLLBACK;");
+      throw error;
+    }
+  }
+
+  denyFeedRequest(params: {
+    requestId: string;
+    nowMs: number;
+    nowIso: string;
+    expectedCodeHash?: string;
+  }): DenyFeedRequestResult {
+    this.db.exec("BEGIN IMMEDIATE;");
+    try {
+      const row = this.db
+        .prepare(`SELECT * FROM feed_requests WHERE request_id = ?`)
+        .get(params.requestId) as FeedRequestRow | undefined;
+      if (!row) {
+        this.db.exec("ROLLBACK;");
+        return { outcome: "not_found" };
+      }
+      if (row.status !== "pending") {
+        this.db.exec("ROLLBACK;");
+        return { outcome: "already_handled", status: row.status };
+      }
+      const expiresMs = Date.parse(row.expires_at);
+      if (Number.isNaN(expiresMs) || params.nowMs >= expiresMs) {
+        this.db
+          .prepare(`UPDATE feed_requests SET status = 'expired', confirm_code_hash = NULL WHERE request_id = ?`)
+          .run(row.request_id);
+        this.db.exec("COMMIT;");
+        return { outcome: "expired" };
+      }
+      if (params.expectedCodeHash !== undefined) {
+        if (
+          !row.confirm_code_hash ||
+          !constantTimeHexEqual(params.expectedCodeHash, row.confirm_code_hash)
+        ) {
+          this.db.exec("ROLLBACK;");
+          return { outcome: "invalid_code" };
+        }
+      }
+      this.db
+        .prepare(
+          `UPDATE feed_requests
+           SET status = 'denied', confirm_code_hash = NULL, denied_at = ?
+           WHERE request_id = ? AND status = 'pending'`,
+        )
+        .run(params.nowIso, row.request_id);
+      const updated = this.db
+        .prepare(`SELECT * FROM feed_requests WHERE request_id = ?`)
+        .get(row.request_id) as unknown as FeedRequestRow;
+      this.db.exec("COMMIT;");
+      return { outcome: "denied", request: updated };
+    } catch (error) {
+      this.db.exec("ROLLBACK;");
+      throw error;
+    }
   }
 
   close(): void {

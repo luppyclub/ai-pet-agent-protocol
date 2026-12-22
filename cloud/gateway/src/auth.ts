@@ -1,13 +1,16 @@
 import { constantTimeHexEqual, sha256Hex } from "./crypto.js";
 import type { GatewayDatabase, GrantRow } from "./db.js";
 
+export type GrantPrincipalType = "helper" | "assistant";
+export type GrantAction = "read" | "feed" | "feed_request";
+
 export type Principal =
   | {
       role: "owner";
       id: string;
     }
   | {
-      role: "helper";
+      role: "helper" | "assistant";
       id: string;
       grant_id: string;
       device_ids: string[];
@@ -59,8 +62,9 @@ export class Authenticator {
 
     const deviceIds = JSON.parse(grant.device_ids_json) as string[];
     const actions = JSON.parse(grant.actions_json) as string[];
+    const role: GrantPrincipalType = grant.principal_type === "assistant" ? "assistant" : "helper";
     return {
-      role: "helper",
+      role,
       id: grant.helper_id,
       grant_id: grant.grant_id,
       device_ids: deviceIds,
@@ -76,7 +80,7 @@ export function canAccessDevice(principal: Principal, deviceId: string): boolean
   return principal.device_ids.includes(deviceId);
 }
 
-export function hasAction(principal: Principal, action: "read" | "feed"): boolean {
+export function hasAction(principal: Principal, action: GrantAction): boolean {
   if (principal.role === "owner") return true;
   return principal.actions.includes(action);
 }

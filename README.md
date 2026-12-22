@@ -26,9 +26,9 @@ The protocol has three goals:
 | Booking | Idempotent request followed by business confirmation | Implemented through `create_deal`; portable AIPAP endpoints and hold semantics are `planned` |
 | Care Event Log | Append-only signed care events | `planned` |
 | Memory Export & Erasure | Signed JSON bundle and SHA-256 erasure receipt | `planned` |
-| Pet Devices (profile 0.2 draft) | MQTT messages and safety rules for feeders, fountains, litter boxes, scales, and trackers | Reference [self-hosted gateway and virtual feeder simulator](cloud/README.md); physical device firmware and assistant confirmation are `planned` |
+| Pet Devices (profile 0.2 draft) | MQTT messages and safety rules for feeders, fountains, litter boxes, scales, and trackers | Reference [self-hosted gateway, virtual feeder simulator](cloud/README.md), and [MCP assistant demo](docs/DEMO.md); physical device firmware is `planned` |
 
-The normative target and the implementation boundary are documented in [SPEC.md](SPEC.md). The [device profile](docs/DEVICES.md) describes how pet devices work offline and stay within limits they enforce themselves; try it without hardware using the [self-hosted cloud and simulator](cloud/README.md). [Why AIPAP has no token](docs/COMPARISON.md) explains the design choices.
+The normative target and the implementation boundary are documented in [SPEC.md](SPEC.md). The [device profile](docs/DEVICES.md) describes how pet devices work offline and stay within limits they enforce themselves; try it without hardware using the [self-hosted cloud and simulator](cloud/README.md) or the [10-minute MCP demo](docs/DEMO.md). [Why AIPAP has no token](docs/COMPARISON.md) explains the design choices.
 
 ## Who this is for
 

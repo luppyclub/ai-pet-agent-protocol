@@ -1,0 +1,162 @@
+# 10-Minute Demo: Cloud, Virtual Feeder, and AI Assistant (MCP)
+
+Status: **Draft reference implementation (`planned` protocol 0.2)**. Everything runs locally on your machine with a virtual feeder simulator — no hardware and no Luppy servers required.
+
+In this walkthrough you will:
+
+1. Start the self-hosted MQTT broker, gateway, and virtual feeder.
+2. Configure safety limits and dispense one meal.
+3. Give an AI assistant a scoped MCP token (`read` + `feed_request`).
+4. Ask your assistant *"Did the cat eat today?"* (using `events_list`).
+5. Let the assistant request a meal and approve it once as a human.
+
+## Prerequisites
+
+- Docker with Compose (`docker compose version`)
+- `curl` and `node` (Node.js 22+)
+- Optional: any MCP client that supports Streamable HTTP with a bearer token header
+
+## 1. Start the cloud and virtual feeder (~2 min)
+
+From the repository root, start Mosquitto (TLS 1.2+), the gateway, and the auto-paired virtual feeder bound to `127.0.0.1` only:
+
+```sh
+docker compose -f cloud/compose.yaml -f cloud/compose.localhost.yaml --profile simulator up -d --build --wait
+```
+
+Grab your generated owner bearer token (keep it private):
+
+```sh
+TOKEN=$(docker compose -f cloud/compose.yaml exec -T gateway cat /secrets/owner-token)
+```
+
+Verify the virtual feeder is online and note its `device_id`:
+
+```sh
+DEVICE_ID=$(curl -sf -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8080/v1/devices \
+  | node -e "const d = JSON.parse(require('fs').readFileSync(0,'utf8')); console.log(d.devices[0].device_id)")
+echo "$DEVICE_ID"
+```
+
+## 2. Set limits and dispense a morning meal (~2 min)
+
+A new feeder refuses to dispense until the owner sets limits (`limits_unset`). Set a 40 g portion limit and a 120 g daily limit:
+
+```sh
+curl -sf -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"type":"feeder.set_limits","params":{"portion_max_g":40,"daily_max_g":120}}' \
+  "http://127.0.0.1:8080/v1/devices/$DEVICE_ID/commands"
+```
+
+Trigger a 20 g feeding as the owner so there is an event to query:
+
+```sh
+curl -sf -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"type":"feeder.feed","params":{"amount_g":20}}' \
+  "http://127.0.0.1:8080/v1/devices/$DEVICE_ID/commands"
+```
+
+## 3. Issue a scoped assistant token (~1 min)
+
+Create an assistant grant that can read devices/events and **request** a feed (`feed_request`), but cannot send commands directly or change limits, schedules, or grants:
+
+```sh
+EXPIRES=$(node -e "console.log(new Date(Date.now() + 3600_000).toISOString().slice(0,19) + 'Z')")
+
+ASSISTANT_TOKEN=$(curl -sf -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d "{\"helper_id\":\"agt_demo_0001\",\"principal_type\":\"assistant\",\"device_ids\":[\"$DEVICE_ID\"],\"actions\":[\"read\",\"feed_request\"],\"expires_at\":\"$EXPIRES\"}" \
+  http://127.0.0.1:8080/v1/grants \
+  | node -e "const d = JSON.parse(require('fs').readFileSync(0,'utf8')); console.log(d.token)")
+```
+
+## 4. Connect an MCP assistant and ask "Did the cat eat today?" (~3 min)
+
+Point any Streamable HTTP MCP client at:
+
+- URL: `http://127.0.0.1:8080/mcp`
+- Header: `Authorization: Bearer <ASSISTANT_TOKEN>`
+
+The gateway exposes exactly four MCP tools:
+
+- `devices_list` — list accessible devices (location fields omitted)
+- `device_status` — inspect one device's description and state
+- `events_list` — query events (`since`, `since_seq`, `type`, `limit`; `tracker.zone` omitted)
+- `feed_request` — create a **pending** feeding request that waits for human confirmation
+
+To test the same call directly with `curl`, first list the tools:
+
+```sh
+curl -sf -X POST http://127.0.0.1:8080/mcp \
+  -H "Authorization: Bearer $ASSISTANT_TOKEN" \
+  -H "Content-Type: application/json" \
+  -H "Accept: application/json, text/event-stream" \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}'
+```
+
+Now query today's `feeder.dispensed` events (what the assistant calls when you ask *"Did the cat eat today?"*):
+
+```sh
+TODAY=$(date -u +%Y-%m-%dT00:00:00Z)
+
+curl -sf -X POST http://127.0.0.1:8080/mcp \
+  -H "Authorization: Bearer $ASSISTANT_TOKEN" \
+  -H "Content-Type: application/json" \
+  -H "Accept: application/json, text/event-stream" \
+  -d "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"events_list\",\"arguments\":{\"device_id\":\"$DEVICE_ID\",\"type\":\"feeder.dispensed\",\"since\":\"$TODAY\"}}}"
+```
+
+**Important honesty note:** a `feeder.dispensed` event means food left the hopper. It does not prove the pet ate it (`docs/DEVICES.md` §8.2). An assistant should report *"20 g was dispensed at <time> (cannot confirm it was eaten)"*.
+
+## 5. Request a feed and confirm it once as a human (~2 min)
+
+Ask the assistant to request a 15 g feeding:
+
+```sh
+REQ_ID=$(curl -sf -X POST http://127.0.0.1:8080/mcp \
+  -H "Authorization: Bearer $ASSISTANT_TOKEN" \
+  -H "Content-Type: application/json" \
+  -H "Accept: application/json, text/event-stream" \
+  -d "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"feed_request\",\"arguments\":{\"device_id\":\"$DEVICE_ID\",\"amount_g\":15,\"reason\":\"Afternoon snack\"}}}" \
+  | node -e "const r = JSON.parse(require('fs').readFileSync(0,'utf8')); const p = JSON.parse(r.result.content[0].text); console.log(p.request_id)")
+echo "Pending request: $REQ_ID"
+```
+
+Check the device state — **no food has been dispensed yet** (`used_g` is still `20`):
+
+```sh
+curl -sf -H "Authorization: Bearer $TOKEN" "http://127.0.0.1:8080/v1/devices/$DEVICE_ID" \
+  | node -e "const d = JSON.parse(require('fs').readFileSync(0,'utf8')); console.log('used_g =', d.state.feeder.used_g)"
+```
+
+Approve it once using either channel:
+
+- **Browser page:** open `http://127.0.0.1:8080/confirm/$REQ_ID`, paste your owner token (or the one-time code from gateway logs), and click **Confirm feed**.
+- **One-time code via CLI:**
+
+```sh
+docker compose -f cloud/compose.yaml logs gateway | grep "$REQ_ID"
+# Copy the value after code=
+curl -sf -X POST -H "Content-Type: application/json" \
+  -d '{"code":"<ONE_TIME_CODE>"}' \
+  "http://127.0.0.1:8080/v1/feed-requests/$REQ_ID/confirm"
+```
+
+Running the confirmation a second time returns `409 Conflict` and sends no extra command. The command that ran is marked `actor.type: "assistant"` and `confirmed_by.type: "owner"`, and the virtual feeder still checks its own portion and daily limits.
+
+## 6. Clean up
+
+Stop all containers and delete all generated volumes, keys, and events:
+
+```sh
+docker compose -f cloud/compose.yaml -f cloud/compose.localhost.yaml --profile simulator down -v
+```
+
+## Read-only assistant token (optional)
+
+If you want an assistant that can only answer questions and cannot even create a pending request, omit `feed_request`:
+
+```json
+{ "helper_id": "agt_reader_01", "principal_type": "assistant", "device_ids": ["<DEVICE_ID>"], "actions": ["read"], "expires_at": "<UTC>" }
+```
+
+Calling `feed_request` with that token returns an MCP tool error and creates no request.
