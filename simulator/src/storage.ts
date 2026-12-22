@@ -19,8 +19,7 @@ export function createInitialPersistentData(): FeederPersistentData {
     fault: null,
     command_cache: [],
     dispense_records: [],
-    entry_last_date: {},
-    entry_skipped_date: {},
+    entry_last_run_ms: {},
     in_flight: null,
     food_low_reported: false,
   };

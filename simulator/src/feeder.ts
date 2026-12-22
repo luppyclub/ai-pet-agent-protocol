@@ -24,6 +24,8 @@ const MAX_EXPIRY_AHEAD_MS = 600_000; // 10 minutes (§4.4)
 const ROLLING_WINDOW_MS = 24 * 3_600_000; // 24 hours (§8.2)
 const SCHEDULE_SAME_ENTRY_EXEMPTION_MS = 22 * 3_600_000; // 22 hours (§8.2)
 const SCHEDULE_CATCHUP_MS = 15 * 60_000; // 15 minutes (§8.4)
+const SCHEDULE_MIN_GAP_MS = 3_600_000; // 1 hour between runs of one entry (§8.4)
+const CLOCK_JUMP_MS = 5_000; // a larger disagreement with the monotonic timer is a jump (§8.2)
 const MESSAGE_ID_RE = /^[A-Za-z0-9_-]{8,64}$/;
 const ENTRY_ID_RE = /^[A-Za-z0-9_-]{1,32}$/;
 const TIME_RE = /^([01][0-9]|2[0-3]):[0-5][0-9]$/;
@@ -128,6 +130,8 @@ export interface FeederOptions {
   firmwareVersion?: string;
   buttonAmountG?: number;
   now?: () => number;
+  /** Milliseconds of a timer that cannot jump (§8.2). With a custom `now`, defaults to it. */
+  monotonic?: () => number;
   clockSet?: boolean;
   /** Max unacknowledged events kept in queue (MUST be >= 100 per §4.3). */
   eventQueueCapacity?: number;
@@ -156,6 +160,9 @@ export class Feeder {
   private readonly buttonAmountG: number;
   private readonly store: FeederStore;
   private readonly nowFn: () => number;
+  private readonly monotonicFn: () => number;
+  /** Last point where the clock and the monotonic timer were compared. */
+  private clockBase: { wallMs: number; monoMs: number } | null = null;
   private readonly eventQueueCapacity: number;
   private readonly commandCacheCapacity: number;
   private readonly dispenseRecordCapacity: number;
@@ -186,6 +193,7 @@ export class Feeder {
     this.firmwareVersion = options.firmwareVersion ?? "0.1.0";
     this.buttonAmountG = options.buttonAmountG ?? this.capability.step_g;
     this.nowFn = options.now ?? (() => Date.now());
+    this.monotonicFn = options.monotonic ?? options.now ?? (() => performance.now());
     this.clockIsSet = options.clockSet ?? true;
     this.eventQueueCapacity = options.eventQueueCapacity ?? 100;
     this.commandCacheCapacity = options.commandCacheCapacity ?? 32;
@@ -195,6 +203,7 @@ export class Feeder {
     this.callbacks = options.callbacks ?? {};
 
     this.data = this.store.load();
+    this.readClock();
     this.recoverInterruptedDispense();
   }
 
@@ -251,7 +260,7 @@ export class Feeder {
     };
   }
 
-  getUsedGrams(nowMs = this.nowFn(), excludeEntryOlderThan22h?: string): number {
+  getUsedGrams(nowMs = this.readClock(), excludeEntryOlderThan22h?: string): number {
     if (!this.clockIsSet) {
       return this.data.dispense_records.reduce((sum, r) => sum + r.amount_g, 0);
     }
@@ -274,7 +283,7 @@ export class Feeder {
   }
 
   getState(): DeviceState {
-    const nowMs = this.nowFn();
+    const nowMs = this.readClock();
     return {
       aipap_version: "0.2",
       device_id: this.deviceId,
@@ -373,17 +382,13 @@ export class Feeder {
       return null;
     }
 
-    const nowMs = this.nowFn();
+    const nowMs = this.readClock();
 
     // Helper for replying and caching (only if cache can hold it without dropping an unexpired entry).
     const reject = (reason: Reason, expiresAtMs: number): CommandReply => {
       const reply = this.buildReply(commandId, nowMs, "rejected", reason);
       if (this.ensureCommandCacheSpace(nowMs)) {
-        this.data.command_cache.push({
-          command_id: commandId,
-          expires_at_ms: expiresAtMs,
-          reply,
-        });
+        this.cacheReply(reply, expiresAtMs, nowMs);
         this.persist();
       }
       this.callbacks.onReply?.(reply);
@@ -524,7 +529,7 @@ export class Feeder {
     dailyMaxG: number,
   ): CommandReply {
     const storeAndReply = (reply: CommandReply): CommandReply => {
-      this.data.command_cache.push({ command_id: commandId, expires_at_ms: expiresAtMs, reply });
+      this.cacheReply(reply, expiresAtMs, nowMs);
       this.persist();
       this.callbacks.onReply?.(reply);
       return reply;
@@ -543,7 +548,7 @@ export class Feeder {
     this.data.limits = { portion_max_g: portionMaxG, daily_max_g: dailyMaxG };
     const queued = this.enqueueEventDeferred("config.changed", { changed: "limits", command_id: commandId }, nowMs);
     const reply = this.buildReply(commandId, nowMs, "done");
-    this.data.command_cache.push({ command_id: commandId, expires_at_ms: expiresAtMs, reply });
+    this.cacheReply(reply, expiresAtMs, nowMs);
     this.persist();
     if (queued.shouldSend) this.callbacks.onEventToSend?.(queued.event);
     this.emitState();
@@ -558,7 +563,7 @@ export class Feeder {
     schedule: Schedule,
   ): CommandReply {
     const storeAndReply = (reply: CommandReply): CommandReply => {
-      this.data.command_cache.push({ command_id: commandId, expires_at_ms: expiresAtMs, reply });
+      this.cacheReply(reply, expiresAtMs, nowMs);
       this.persist();
       this.callbacks.onReply?.(reply);
       return reply;
@@ -596,11 +601,11 @@ export class Feeder {
     }
 
     this.data.schedule = schedule;
-    this.resetScheduleProgress(schedule, nowMs);
+    this.resetScheduleProgress(nowMs);
 
     const queued = this.enqueueEventDeferred("config.changed", { changed: "schedule", command_id: commandId }, nowMs);
     const reply = this.buildReply(commandId, nowMs, "done");
-    this.data.command_cache.push({ command_id: commandId, expires_at_ms: expiresAtMs, reply });
+    this.cacheReply(reply, expiresAtMs, nowMs);
     this.persist();
     if (queued.shouldSend) this.callbacks.onEventToSend?.(queued.event);
     this.emitState();
@@ -609,19 +614,9 @@ export class Feeder {
   }
 
   /** §8.4: Times that passed before the schedule was stored are ignored. */
-  private resetScheduleProgress(schedule: Schedule, nowMs: number): void {
-    const tz = parsePosixTz(schedule.timezone)!;
-    const local = utcToLocal(tz, nowMs);
+  private resetScheduleProgress(nowMs: number): void {
     this.data.schedule_set_at_ms = nowMs;
-    this.data.entry_last_date = {};
-    this.data.entry_skipped_date = {};
-    for (const entry of schedule.entries) {
-      const [h, m] = entry.time.split(":").map(Number);
-      const scheduledMs = resolveScheduledUtcMs(tz, local.year, local.month, local.day, h!, m!);
-      if (scheduledMs < nowMs) {
-        this.data.entry_last_date[entry.entry_id] = local.date;
-      }
-    }
+    this.data.entry_last_run_ms = {};
   }
 
   private handleFeedCommand(
@@ -632,7 +627,7 @@ export class Feeder {
     actorType: ActorType,
   ): CommandReply | "async" {
     const storeAndReply = (reply: CommandReply): CommandReply => {
-      this.data.command_cache.push({ command_id: commandId, expires_at_ms: expiresAtMs, reply });
+      this.cacheReply(reply, expiresAtMs, nowMs);
       this.persist();
       this.callbacks.onReply?.(reply);
       return reply;
@@ -679,7 +674,7 @@ export class Feeder {
   /** Simulate pressing the physical button on the feeder (§8.2). */
   pressButton(): { accepted: boolean; reason?: SkippedReason } {
     if (!this.clockIsSet) return { accepted: false };
-    const nowMs = this.nowFn();
+    const nowMs = this.readClock();
     if (!this.data.limits) return { accepted: false, reason: "limits_unset" };
     if (this.data.fault !== null) return { accepted: false, reason: "fault" };
     if (this.isDispensing) return { accepted: false, reason: "busy" };
@@ -706,7 +701,7 @@ export class Feeder {
    * Evaluate the offline schedule at the current device time (§8.4).
    * Call periodically (e.g., every second or explicitly in tests with a fake clock).
    */
-  tickSchedule(nowMs = this.nowFn()): void {
+  tickSchedule(nowMs = this.readClock()): void {
     if (!this.clockIsSet || !this.data.schedule) return;
     const tz = parsePosixTz(this.data.schedule.timezone);
     if (!tz) return;
@@ -718,16 +713,17 @@ export class Feeder {
     const tomorrow = shiftCalendarDate(local.year, local.month, local.day, 1).date;
     if (
       (this.data.schedule_set_at_ms ?? 0) > nowMs + 24 * 3_600_000 ||
-      Object.values(this.data.entry_last_date).some((d) => d > tomorrow)
+      Object.values(this.data.entry_last_run_ms).some((ms) => utcToLocal(tz, ms).date > tomorrow)
     ) {
-      this.resetScheduleProgress(this.data.schedule, nowMs);
+      this.resetScheduleProgress(nowMs);
       this.persist();
     }
     const setAtMs = this.data.schedule_set_at_ms ?? -Infinity;
     const step = this.capability.step_g;
 
     for (const entry of this.data.schedule.entries) {
-      const lastDate = this.data.entry_last_date[entry.entry_id] ?? "";
+      const lastRunMs = this.data.entry_last_run_ms[entry.entry_id];
+      const lastDate = lastRunMs === undefined ? null : utcToLocal(tz, lastRunMs).date;
       const [h, m] = entry.time.split(":").map(Number);
 
       // §8.4: Check both yesterday's and today's occurrence so meals crossing midnight
@@ -741,7 +737,14 @@ export class Feeder {
           date: local.date,
           scheduledMs: resolveScheduledUtcMs(tz, local.year, local.month, local.day, h!, m!),
         },
-      ].filter((c) => c.scheduledMs <= nowMs && c.scheduledMs >= setAtMs && c.date > lastDate);
+      ].filter(
+        (c) =>
+          c.scheduledMs <= nowMs &&
+          c.scheduledMs >= setAtMs &&
+          // §8.4: once per local date, and not again within an hour of the previous run.
+          (lastRunMs === undefined ||
+            (c.date !== lastDate && c.scheduledMs - lastRunMs >= SCHEDULE_MIN_GAP_MS)),
+      );
 
       if (candidates.length === 0) continue;
 
@@ -754,15 +757,12 @@ export class Feeder {
 
       if (deltaMs > SCHEDULE_CATCHUP_MS) {
         // Past 15-minute catch-up window: never catch up; emit feeder.skipped once per outage/date.
-        this.data.entry_last_date[entry.entry_id] = occ.date;
-        if (this.data.entry_skipped_date[entry.entry_id] !== occ.date) {
-          this.data.entry_skipped_date[entry.entry_id] = occ.date;
-          const reason: SkippedReason = checkReason === "busy" ? "busy" : "missed";
-          const queued = this.enqueueEventDeferred("feeder.skipped", { entry_id: entry.entry_id, reason }, nowMs);
-          this.persist();
-          if (queued.shouldSend) this.callbacks.onEventToSend?.(queued.event);
-          this.emitState();
-        }
+        this.data.entry_last_run_ms[entry.entry_id] = occ.scheduledMs;
+        const reason: SkippedReason = checkReason === "busy" ? "busy" : "missed";
+        const queued = this.enqueueEventDeferred("feeder.skipped", { entry_id: entry.entry_id, reason }, nowMs);
+        this.persist();
+        if (queued.shouldSend) this.callbacks.onEventToSend?.(queued.event);
+        this.emitState();
         continue;
       }
 
@@ -773,8 +773,7 @@ export class Feeder {
 
       if (checkReason !== null) {
         // Blocked by limit, fault, or limits_unset: skip and report, do NOT reduce or retry.
-        this.data.entry_last_date[entry.entry_id] = occ.date;
-        this.data.entry_skipped_date[entry.entry_id] = occ.date;
+        this.data.entry_last_run_ms[entry.entry_id] = occ.scheduledMs;
         const queued = this.enqueueEventDeferred(
           "feeder.skipped",
           { entry_id: entry.entry_id, reason: checkReason },
@@ -788,8 +787,7 @@ export class Feeder {
 
       // Eligible and within catch-up window: start dispense!
       if (!this.ensureDispenseRecordSpace(nowMs)) {
-        this.data.entry_last_date[entry.entry_id] = occ.date;
-        this.data.entry_skipped_date[entry.entry_id] = occ.date;
+        this.data.entry_last_run_ms[entry.entry_id] = occ.scheduledMs;
         const queued = this.enqueueEventDeferred("feeder.skipped", { entry_id: entry.entry_id, reason: "busy" }, nowMs);
         this.persist();
         if (queued.shouldSend) this.callbacks.onEventToSend?.(queued.event);
@@ -798,7 +796,7 @@ export class Feeder {
       }
 
       const rounded = entry.amount_g - (entry.amount_g % step);
-      this.data.entry_last_date[entry.entry_id] = occ.date;
+      this.data.entry_last_run_ms[entry.entry_id] = occ.scheduledMs;
       this.startDispense({
         source: "schedule",
         amount_g: rounded,
@@ -877,7 +875,7 @@ export class Feeder {
         return;
       }
 
-      const doneAtMs = this.nowFn();
+      const doneAtMs = this.readClock();
       this.isDispensing = false;
       this.executingCommandId = null;
       this.data.in_flight = null;
@@ -904,11 +902,7 @@ export class Feeder {
         let reply: CommandReply | undefined;
         if (opts.command_id && opts.command_expires_at_ms !== undefined) {
           reply = this.buildReply(opts.command_id, doneAtMs, "failed", reason, dispensedG);
-          this.data.command_cache.push({
-            command_id: opts.command_id,
-            expires_at_ms: opts.command_expires_at_ms,
-            reply,
-          });
+          this.cacheReply(reply, opts.command_expires_at_ms, doneAtMs, opts.started_at_ms);
         }
         this.persist();
         if (queued.shouldSend) this.callbacks.onEventToSend?.(queued.event);
@@ -942,11 +936,7 @@ export class Feeder {
       let reply: CommandReply | undefined;
       if (opts.command_id && opts.command_expires_at_ms !== undefined) {
         reply = this.buildReply(opts.command_id, doneAtMs, "done", undefined, dispensedG);
-        this.data.command_cache.push({
-          command_id: opts.command_id,
-          expires_at_ms: opts.command_expires_at_ms,
-          reply,
-        });
+        this.cacheReply(reply, opts.command_expires_at_ms, doneAtMs, opts.started_at_ms);
       }
       this.persist();
       if (queued.shouldSend) this.callbacks.onEventToSend?.(queued.event);
@@ -976,6 +966,51 @@ export class Feeder {
   }
 
   /**
+   * §8.2: Read the clock. While powered, a jump of the clock (a wrong NTP answer, a corrected
+   * clock) is measured against the monotonic timer and stored times move with it, so that
+   * their age stays the same.
+   */
+  private readClock(): number {
+    const wallMs = this.nowFn();
+    if (!this.clockIsSet) return wallMs;
+    const monoMs = this.monotonicFn();
+    if (this.clockBase) {
+      const jumpMs = Math.round(wallMs - this.clockBase.wallMs - (monoMs - this.clockBase.monoMs));
+      // Keep the base on small differences, so that a slow drift adds up.
+      if (Math.abs(jumpMs) <= CLOCK_JUMP_MS) return wallMs;
+      this.shiftStoredTimes(jumpMs);
+    }
+    this.clockBase = { wallMs, monoMs };
+    return wallMs;
+  }
+
+  private shiftStoredTimes(jumpMs: number): void {
+    for (const record of this.data.dispense_records) record.at_ms += jumpMs;
+    for (const cached of this.data.command_cache) {
+      if (cached.held_until_ms !== undefined) cached.held_until_ms += jumpMs;
+    }
+    for (const entryId of Object.keys(this.data.entry_last_run_ms)) {
+      this.data.entry_last_run_ms[entryId]! += jumpMs;
+    }
+    if (this.data.schedule_set_at_ms !== null) this.data.schedule_set_at_ms += jumpMs;
+    this.persist();
+  }
+
+  /**
+   * §4.4: A command id is kept until its `expires_at` has passed. `held_until_ms` is the same
+   * lifetime counted from receipt, so that a clock jump cannot shorten it.
+   */
+  private cacheReply(reply: CommandReply, expiresAtMs: number, nowMs: number, receivedAtMs = nowMs): void {
+    const holdMs = Math.min(Math.max(expiresAtMs - receivedAtMs, 0), MAX_EXPIRY_AHEAD_MS);
+    this.data.command_cache.push({
+      command_id: reply.command_id,
+      expires_at_ms: expiresAtMs,
+      held_until_ms: nowMs + holdMs,
+      reply,
+    });
+  }
+
+  /**
    * §8.5: If power was lost while motor was running, after restart do NOT run that
    * command or entry again. Emit feeder.failed (reason: "interrupted", dispensed_g: null)
    * and store a failed reply for the command.
@@ -984,7 +1019,7 @@ export class Feeder {
     const inFlight = this.data.in_flight;
     if (!inFlight) return;
 
-    const nowMs = this.nowFn();
+    const nowMs = this.readClock();
     this.data.in_flight = null;
     const eventData: Record<string, unknown> = {
       source: inFlight.source,
@@ -998,11 +1033,7 @@ export class Feeder {
 
     if (inFlight.command_id) {
       const reply = this.buildReply(inFlight.command_id, nowMs, "failed", "interrupted", null);
-      this.data.command_cache.push({
-        command_id: inFlight.command_id,
-        expires_at_ms: nowMs + MAX_EXPIRY_AHEAD_MS,
-        reply,
-      });
+      this.cacheReply(reply, nowMs + MAX_EXPIRY_AHEAD_MS, nowMs);
     }
     this.persist();
   }
@@ -1018,7 +1049,7 @@ export class Feeder {
     const nextCache = [];
     let remainingToEvict = this.data.command_cache.length - this.commandCacheCapacity + 1;
     for (const entry of this.data.command_cache) {
-      if (remainingToEvict > 0 && nowMs >= entry.expires_at_ms) {
+      if (remainingToEvict > 0 && nowMs >= entry.expires_at_ms && nowMs >= (entry.held_until_ms ?? 0)) {
         remainingToEvict -= 1;
         continue;
       }
