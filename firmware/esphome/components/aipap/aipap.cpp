@@ -128,6 +128,23 @@ void AipapComponent::publish(const char *suffix, const std::string &payload, boo
 #endif
 }
 
+#ifdef AIPAP_QEMU_RAM_STORAGE
+// QEMU flushes its whole flash cache after every flash write, so saving the state takes
+// about 40 s there. This test build keeps the state and the queue in memory only.
+bool AipapComponent::load_state(State &state) { return false; }
+bool AipapComponent::save_state(const State &state) { return true; }
+bool AipapComponent::load_event(size_t slot, EventRecord &event) {
+  const auto found = this->ram_events_.find(slot);
+  if (found == this->ram_events_.end())
+    return false;
+  event = found->second;
+  return true;
+}
+bool AipapComponent::save_event(size_t slot, const EventRecord &event) {
+  this->ram_events_[slot] = event;
+  return true;
+}
+#else
 bool AipapComponent::load_state(State &state) {
 #ifdef USE_HOST
   auto *bytes = reinterpret_cast<uint8_t *>(&state);
@@ -166,10 +183,24 @@ bool AipapComponent::save_event(size_t slot, const EventRecord &event) {
   const bool saved = this->event_pref_[slot].save(&event);
   return global_preferences->sync() && saved;
 }
+#endif
+
+// Off in the reverse order of on, so the direction line never moves a powered driver.
+void AipapComponent::drive_motor_(bool on) {
+  if (on) {
+    if (this->direction_ != nullptr)
+      this->direction_->turn_on();
+    this->motor_->turn_on();
+  } else {
+    this->motor_->turn_off();
+    if (this->direction_ != nullptr)
+      this->direction_->turn_off();
+  }
+}
 
 void AipapComponent::motor(bool on) {
   if (!on) {
-    this->motor_->turn_off();
+    this->drive_motor_(false);
     this->motor_on_ = false;
 #ifdef USE_ESP32
     if (this->cut_timer_ != nullptr)
@@ -186,14 +217,14 @@ void AipapComponent::motor(bool on) {
   }
 #endif
   this->motor_on_ = true;
-  this->motor_->turn_on();
+  this->drive_motor_(true);
 }
 
 #ifdef USE_ESP32
 void AipapComponent::cut_motor_(void *component) {
   auto *self = static_cast<AipapComponent *>(component);
   // Off first, then the flag: a new dispense can never be left running with the flag cleared.
-  self->motor_->turn_off();
+  self->drive_motor_(false);
   self->cut_off_ = true;
 }
 #endif

@@ -3,6 +3,7 @@
 // ESPHome side of the feeder: flash, clock, MQTT, motor, and sensors. The rules are in core.cpp.
 
 #include <atomic>
+#include <map>
 #include <memory>
 #include <string>
 
@@ -14,6 +15,9 @@
 #include "esphome/core/preferences.h"
 #ifdef USE_ESP32
 #include <esp_timer.h>
+#endif
+#if defined(AIPAP_QEMU_RAM_STORAGE) && !defined(USE_ETHERNET_OPENETH)
+#error "AIPAP_QEMU_RAM_STORAGE loses all data at power-off: it is only for the QEMU test"
 #endif
 
 namespace esphome::aipap {
@@ -46,6 +50,8 @@ class AipapComponent : public Component, public Port {
   void set_pulse_timeout(uint32_t ms) { this->config_.pulse_timeout_ms = ms; }
   void set_time(time::RealTimeClock *time) { this->time_ = time; }
   void set_motor_output(output::BinaryOutput *motor) { this->motor_ = motor; }
+  // Optional second line of a motor driver, switched together with motor_output.
+  void set_motor_direction_output(output::BinaryOutput *direction) { this->direction_ = direction; }
   void set_dispense_sensor(binary_sensor::BinarySensor *sensor) { this->dispense_sensor_ = sensor; }
   void set_food_low_sensor(binary_sensor::BinarySensor *sensor) { this->food_low_sensor_ = sensor; }
 
@@ -53,6 +59,9 @@ class AipapComponent : public Component, public Port {
   bool button_feed() { return this->feeder_->button_feed(); }
   void clear_fault() { this->feeder_->clear_fault(); }
   bool set_step_g(uint16_t grams) { return this->feeder_->set_step_g(grams); }
+  // The motor is running for a portion.
+  bool dispensing() const { return this->feeder_ != nullptr && this->feeder_->dispensing(); }
+  bool jammed() const { return this->feeder_ != nullptr && this->feeder_->state().jammed; }
   uint16_t step_g() const { return this->feeder_ != nullptr ? this->feeder_->step_g() : this->config_.step_g; }
   // For a build without MQTT (host): deliver a message as if it came from the gateway.
   void receive_command(const std::string &payload) { this->feeder_->on_command(payload); }
@@ -69,6 +78,7 @@ class AipapComponent : public Component, public Port {
   bool motor_cut_off() override { return this->cut_off_; }
 
  protected:
+  void drive_motor_(bool on);
 #ifdef USE_ESP32
   // Runs in the esp_timer task when the main loop stopped pushing the timer back.
   static void cut_motor_(void *component);
@@ -82,6 +92,7 @@ class AipapComponent : public Component, public Port {
   std::unique_ptr<Feeder> feeder_;
   time::RealTimeClock *time_{nullptr};
   output::BinaryOutput *motor_{nullptr};
+  output::BinaryOutput *direction_{nullptr};
   binary_sensor::BinarySensor *dispense_sensor_{nullptr};
   binary_sensor::BinarySensor *food_low_sensor_{nullptr};
   uint32_t last_tick_{0};
@@ -101,6 +112,9 @@ class AipapComponent : public Component, public Port {
   ESPPreferenceObject state_pref_;
 #endif
   ESPPreferenceObject event_pref_[EVENT_SLOTS];
+#ifdef AIPAP_QEMU_RAM_STORAGE
+  std::map<size_t, EventRecord> ram_events_;
+#endif
 };
 
 }  // namespace esphome::aipap

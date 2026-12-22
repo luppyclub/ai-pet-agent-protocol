@@ -1,0 +1,55 @@
+# The Solo configuration as it runs in QEMU: the same ESP32 image except for what QEMU
+# does not have. Ethernet replaces Wi-Fi, the serial log is on, and a script stands in for
+# the motor wheel and the food sensor. run.mjs copies this file next to the Solo file.
+
+substitutions:
+  # QEMU has no DS3231, so the time comes from SNTP and the clock pins move off the
+  # serial log.
+  sda_pin: GPIO21
+  scl_pin: GPIO22
+  hopper_pulses: "4" # portions with food before the simulated hopper is empty
+
+packages:
+  solo: !include feeder-petkit-solo.yaml
+
+wifi: !remove
+
+ethernet:
+  type: OPENETH
+
+logger:
+  baud_rate: 115200
+
+mqtt:
+  port: 18883 # the test proxy, which can cut the connection
+
+globals:
+  - id: hopper
+    type: int
+    initial_value: ${hopper_pulses}
+
+interval:
+  - interval: 500ms
+    then:
+      - if:
+          condition:
+            lambda: return id(feeder).dispensing();
+          then:
+            - if:
+                condition:
+                  lambda: return id(hopper) > 0;
+                then:
+                  - lambda: id(hopper) -= 1;
+                  - binary_sensor.template.publish:
+                      id: food_sensor
+                      state: false
+                  - binary_sensor.template.publish:
+                      id: food_sensor
+                      state: true
+            - binary_sensor.template.publish:
+                id: rotation_sensor
+                state: false
+            - delay: 100ms
+            - binary_sensor.template.publish:
+                id: rotation_sensor
+                state: true

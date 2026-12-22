@@ -1,6 +1,6 @@
 # Self-hosted AIPAP Cloud & Virtual Feeder
 
-Status: **Draft reference implementation (`planned` protocol 0.2)**. Runs locally for testing the [AIPAP Device Profile 0.2](../docs/DEVICES.md) without hardware. Not deployed to any Luppy server, and the [prototype feeder firmware](../firmware/README.md) has not been run against it. See the [10-minute demo](../docs/DEMO.md) to try the cloud, virtual feeder, and MCP assistant end to end.
+Status: **Draft reference implementation (`planned` protocol 0.2)**. Runs locally for testing the [AIPAP Device Profile 0.2](../docs/DEVICES.md) without hardware. Not deployed to any Luppy server. The [prototype feeder firmware](../firmware/README.md) has run against it only on an emulated chip. See the [10-minute demo](../docs/DEMO.md) to try the cloud, virtual feeder, and MCP assistant end to end.
 
 ## What is included
 
@@ -42,6 +42,31 @@ docker compose -f cloud/compose.yaml -f cloud/compose.localhost.yaml --profile s
 To supply your own secrets instead of generating them, copy `cloud/.env.example` to `cloud/.env` and fill in `AIPAP_OWNER_TOKEN` (24+ chars) and `AIPAP_BROKER_PASSWORD`.
 
 To control the base URL emitted in `confirm_url` and gateway logs, set `AIPAP_PUBLIC_URL` (empty by default in `compose.yaml`; set to `http://127.0.0.1:${AIPAP_HTTP_PORT:-8080}` in `compose.localhost.yaml`).
+
+## A real device on your network
+
+The broker certificate must name the address a device connects to, and the broker must
+listen there. `compose.lan.yaml` does both for one address of your computer; the HTTP API
+stays on localhost. Run it without the simulator, with your own LAN address:
+
+```sh
+export AIPAP_LAN_IP=192.168.1.10
+docker compose -f cloud/compose.yaml -f cloud/compose.localhost.yaml -f cloud/compose.lan.yaml up -d --build
+```
+
+Pair the device. The reply holds its `device_id`, `password`, and `ca_cert`, and the
+password is shown only once. For the [firmware](../firmware/README.md) these are
+`device_id`, `mqtt_password`, and `mqtt_ca_certificate` in `secrets.yaml`, and
+`mqtt_broker` is the LAN address.
+
+```sh
+TOKEN=$(docker compose -f cloud/compose.yaml exec -T gateway cat /secrets/owner-token)
+curl -sf -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"name":"Kitchen feeder"}' http://127.0.0.1:8080/v1/devices
+```
+
+A new address issues a new broker certificate from the same CA; devices keep the CA they
+have but need the new address. Keep the port closed to the internet.
 
 ## HTTP API
 
