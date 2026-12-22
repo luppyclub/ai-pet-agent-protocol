@@ -34,6 +34,7 @@ function makeCmd(overrides: Record<string, unknown> = {}, nowMs = BASE_TIME): st
 
 function setupFeeder(opts: {
   now?: () => number;
+  monotonic?: () => number;
   withLimits?: boolean;
   clockSet?: boolean;
   eventQueueCapacity?: number;
@@ -55,6 +56,7 @@ function setupFeeder(opts: {
     deviceId: DEVICE_ID,
     store,
     now,
+    monotonic: opts.monotonic,
     clockSet: opts.clockSet ?? true,
     capability: {
       step_g: 5,
@@ -791,5 +793,128 @@ describe("Feeder offline schedule, DST, event queue, and crash recovery", () => 
     ctxSmall.setClock(Date.parse("2026-12-23T00:00:00Z"));
     ctxSmall.feeder.tickSchedule();
     assert.equal(ctxSmall.feeder.getPendingEventsCount(), 0);
+  });
+});
+
+describe("Feeder clock jumps (§8.2) and schedule repeats (§8.4)", () => {
+  const HOUR = 3_600_000;
+  const DAY = 24 * HOUR;
+
+  /** A device whose clock can jump while its monotonic timer cannot. */
+  function setupJumpy() {
+    let wall = BASE_TIME;
+    let mono = 0;
+    const ctx = setupFeeder({ now: () => wall, monotonic: () => mono });
+    let ids = 0;
+    let dispensed = 0;
+    const drain = () => {
+      let head = ctx.feeder.getOldestPendingEvent();
+      while (head) {
+        if (head.type === "feeder.dispensed") dispensed += 1;
+        ctx.ackHead();
+        head = ctx.feeder.getOldestPendingEvent();
+      }
+    };
+    const send = (overrides: Record<string, unknown>) => {
+      ids += 1;
+      const command = makeCmd({ command_id: `cmd_jump_${String(ids).padStart(4, "0")}`, ...overrides }, wall);
+      return { command, reply: ctx.feeder.handleCommand(command) };
+    };
+    return {
+      ...ctx,
+      send,
+      feed: (amount_g: number) => send({ params: { amount_g } }),
+      /** Real time passes. */
+      elapse(ms: number) {
+        wall += ms;
+        mono += ms;
+        ctx.feeder.tickSchedule();
+        drain();
+      },
+      /** Only the clock moves. */
+      jump(ms: number) {
+        wall += ms;
+        ctx.feeder.tickSchedule();
+        drain();
+      },
+      elapseTo(iso: string) {
+        this.elapse(Date.parse(iso) - wall);
+      },
+      schedule(time: string) {
+        send({
+          type: "feeder.set_schedule",
+          params: { timezone: "UTC0", entries: [{ entry_id: "meal", time, amount_g: 10 }] },
+        });
+        drain();
+      },
+      dispensed: () => {
+        drain();
+        return dispensed;
+      },
+    };
+  }
+
+  const reason = (result: unknown) => (result as CommandReply).reason;
+
+  it("does not free the daily limit when the clock jumps forward or back", () => {
+    for (const jumpMs of [2 * DAY, -2 * DAY]) {
+      const ctx = setupJumpy();
+      for (let i = 0; i < 3; i += 1) ctx.feed(40);
+      ctx.jump(jumpMs);
+      assert.equal(ctx.feeder.getState().feeder.used_g, 120);
+      assert.equal(reason(ctx.feed(5).reply), "daily_limit");
+      // The window still ends 24 real hours after the dispenses, no earlier and no later.
+      ctx.elapse(DAY - 1000);
+      assert.equal(reason(ctx.feed(5).reply), "daily_limit");
+      ctx.elapse(1000);
+      assert.equal(ctx.feed(5).reply, "async");
+    }
+  });
+
+  it("keeps command ids through a forward jump of the clock", () => {
+    const ctx = setupJumpy();
+    const first = ctx.feed(20);
+    // Fill the cache of 32 (the limits command is in it too).
+    for (let i = 0; i < 30; i += 1) ctx.feed(100);
+    ctx.jump(DAY);
+    for (let i = 0; i < 3; i += 1) assert.equal(reason(ctx.feed(100).reply), "busy");
+    ctx.jump(-DAY);
+    assert.equal((ctx.feeder.handleCommand(first.command) as CommandReply).status, "done");
+    assert.equal(ctx.dispensed(), 1);
+    // After its real lifetime an id can be evicted again.
+    ctx.elapse(61_000);
+    assert.equal(reason(ctx.feed(100).reply), "portion_limit");
+  });
+
+  it("moves the last run of an entry and the schedule time with the clock", () => {
+    const ctx = setupJumpy();
+    ctx.schedule("12:00");
+    ctx.elapseTo("2026-12-22T12:00:00Z");
+    assert.equal(ctx.dispensed(), 1);
+    for (const jumpMs of [400 * DAY, -400 * DAY, -3 * HOUR, 3 * HOUR]) {
+      ctx.jump(jumpMs);
+      assert.equal(ctx.dispensed(), 1);
+    }
+    ctx.elapseTo("2026-12-23T12:00:00Z");
+    assert.equal(ctx.dispensed(), 2);
+  });
+
+  it("does not repeat a meal when the clock is corrected by seconds around midnight", () => {
+    for (const time of ["00:00", "23:59"]) {
+      for (const seconds of [-30, -6, -3, 3, 6, 30]) {
+        const label = `${time}, ${seconds}s`;
+        const ctx = setupJumpy();
+        ctx.schedule(time);
+        const due = time === "00:00" ? "2026-12-23T00:00:00Z" : "2026-12-22T23:59:00Z";
+        ctx.elapseTo(due);
+        assert.equal(ctx.dispensed(), 1, label);
+        ctx.jump(seconds * 1000);
+        for (let i = 0; i < 3; i += 1) ctx.elapse(30_000);
+        assert.equal(ctx.dispensed(), 1, label);
+        // The next day's meal is not lost.
+        ctx.elapseTo(new Date(Date.parse(due) + DAY).toISOString());
+        assert.equal(ctx.dispensed(), 2, label);
+      }
+    }
   });
 });

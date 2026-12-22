@@ -122,6 +122,8 @@ export interface CommandReply {
 export interface CachedCommand {
   command_id: string;
   expires_at_ms: number;
+  /** Expiry as an age on the device clock; moves with clock jumps (§8.2). */
+  held_until_ms?: number;
   reply: CommandReply;
 }
 
@@ -153,10 +155,8 @@ export interface FeederPersistentData {
   fault: Fault | null;
   command_cache: CachedCommand[];
   dispense_records: DispenseRecord[];
-  /** Maps `${entry_id}` -> last local date (YYYY-MM-DD) for which the entry ran or was skipped/failed. */
-  entry_last_date: Record<string, string>;
-  /** Tracks which missed-event alert was already emitted per entry for a given local date. */
-  entry_skipped_date: Record<string, string>;
+  /** Maps `${entry_id}` -> scheduled time of its last run or skip; moves with clock jumps (§8.2). */
+  entry_last_run_ms: Record<string, number>;
   in_flight: InFlightDispense | null;
   food_low_reported: boolean;
 }
