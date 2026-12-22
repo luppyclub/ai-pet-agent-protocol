@@ -103,7 +103,65 @@ assert.equal((await api("GET", `/v1/devices/${deviceId}`, helperToken)).status, 
 assert.equal((await api("DELETE", `/v1/grants/${grant.data.grant_id}`, token)).status, 200);
 assert.equal((await api("GET", `/v1/devices/${deviceId}`, helperToken)).status, 401);
 
-// 7. Verify default compose file exposes zero ports.
+// 7. Assistant MCP flow: read events, create feed_request, confirm once with one-time code from gateway logs.
+const assistantGrant = await api("POST", "/v1/grants", token, {
+  helper_id: "agt_smoke_0001",
+  principal_type: "assistant",
+  device_ids: [deviceId],
+  actions: ["read", "feed_request"],
+  expires_at: new Date(Date.now() + 3600_000).toISOString().slice(0, 19) + "Z",
+});
+assert.equal(assistantGrant.status, 201);
+const assistantToken = assistantGrant.data.token;
+
+async function mcpCall(bearer, id, method, params) {
+  const res = await fetch(`${BASE}/mcp`, {
+    method: "POST",
+    headers: {
+      authorization: `Bearer ${bearer}`,
+      "content-type": "application/json",
+      accept: "application/json, text/event-stream",
+    },
+    body: JSON.stringify({ jsonrpc: "2.0", id, method, params }),
+  });
+  return { status: res.status, data: await res.json() };
+}
+
+const toolsRes = await mcpCall(assistantToken, 1, "tools/list", {});
+assert.equal(toolsRes.status, 200);
+assert.deepEqual(
+  toolsRes.data.result.tools.map((t) => t.name).sort(),
+  ["device_status", "devices_list", "events_list", "feed_request"],
+);
+
+const reqRes = await mcpCall(assistantToken, 2, "tools/call", {
+  name: "feed_request",
+  arguments: { device_id: deviceId, amount_g: 10 },
+});
+assert.equal(reqRes.status, 200);
+const reqPayload = JSON.parse(reqRes.data.result.content[0].text);
+assert.equal(reqPayload.status, "pending_confirmation");
+assert.equal("confirm_code" in reqPayload, false);
+assert.ok(
+  typeof reqPayload.confirm_url === "string" && reqPayload.confirm_url.startsWith(`${BASE}/confirm/`),
+  `confirm_url should be an absolute URL starting with ${BASE}/confirm/, got: ${reqPayload.confirm_url}`,
+);
+const confirmPageRes = await fetch(reqPayload.confirm_url);
+assert.equal(confirmPageRes.status, 200, "confirm_url should open with HTTP 200");
+
+const logs = execFileSync("docker", [...COMPOSE, "logs", "--no-color", "gateway"], { encoding: "utf8" });
+const codeMatch = new RegExp(`id=${reqPayload.request_id}(?=\\s).*?code=([A-Za-z0-9_-]+)`).exec(logs);
+assert.ok(codeMatch, "gateway logs should contain one-time code for pending feed_request");
+const confirm1 = await api("POST", `/v1/feed-requests/${reqPayload.request_id}/confirm`, undefined, {
+  code: codeMatch[1],
+});
+assert.equal(confirm1.status, 202);
+const confirm2 = await api("POST", `/v1/feed-requests/${reqPayload.request_id}/confirm`, undefined, {
+  code: codeMatch[1],
+});
+assert.equal(confirm2.status, 409);
+
+// 8. Verify default compose file exposes zero ports.
 const defaultCfg = execFileSync("docker", ["compose", "-f", "cloud/compose.yaml", "config", "--format", "json"], {
   encoding: "utf8",
 });

@@ -1,11 +1,22 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
-import { Authenticator, canAccessDevice, hasAction, type Principal } from "./auth.js";
+import {
+  Authenticator,
+  canAccessDevice,
+  hasAction,
+  sanitizeEventForPrincipal,
+  sanitizeStateForPrincipal,
+  type GrantPrincipalType,
+  type Principal,
+} from "./auth.js";
+import { CONFIRM_PAGE_HEADERS, renderConfirmErrorPage, renderConfirmPage } from "./confirm-page.js";
 import { canonicalizeJson, randomId, randomSecret, sha256Hex, type SigningKeyPair } from "./crypto.js";
-import type { DeviceRow, GatewayDatabase, GrantRow } from "./db.js";
+import type { DeviceRow, FeedRequestRow, GatewayDatabase, GrantRow } from "./db.js";
+import { handleMcpPostRequest, type FeedRequestCreatedNotice } from "./mcp.js";
 import { BrokerUnavailableError, formatUtcTimestamp, type GatewayMqtt } from "./mqtt.js";
 import type { DeviceSchemaValidators } from "./schemas.js";
 
 const MAX_HTTP_BODY_BYTES = 16_384;
+const MAX_MCP_BODY_BYTES = 65_536;
 const MESSAGE_ID_RE = /^[A-Za-z0-9_-]{8,64}$/;
 const UTC_TIMESTAMP_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})Z$/;
 const DEFAULT_COMMAND_TTL_S = 60;
@@ -29,66 +40,83 @@ export interface GatewayServerOptions {
   signingKey: SigningKeyPair;
   publicBrokerUrl: string;
   caCertPem: string;
+  ownerId?: string;
+  publicUrl?: string;
+  onFeedRequestCreated?: (notice: FeedRequestCreatedNotice) => void;
   now?: () => number;
 }
 
-function sendJson(res: ServerResponse, status: number, body: unknown): void {
+function sendJson(res: ServerResponse, status: number, body: unknown, extraHeaders?: Record<string, string>): void {
   const payload = JSON.stringify(body);
   res.writeHead(status, {
     "content-type": "application/json; charset=utf-8",
     "content-length": Buffer.byteLength(payload),
     "cache-control": "no-store",
+    ...extraHeaders,
   });
   res.end(payload);
+}
+
+function sendHtml(res: ServerResponse, status: number, html: string): void {
+  res.writeHead(status, {
+    ...CONFIRM_PAGE_HEADERS,
+    "content-length": Buffer.byteLength(html),
+  });
+  res.end(html);
 }
 
 function sendError(res: ServerResponse, status: number, code: string, message: string): void {
   sendJson(res, status, { error: { code, message } });
 }
 
-async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
+async function readRawBody(req: IncomingMessage, maxBytes = MAX_HTTP_BODY_BYTES): Promise<Buffer> {
   const chunks: Buffer[] = [];
   let size = 0;
   for await (const chunk of req) {
     const buf = typeof chunk === "string" ? Buffer.from(chunk) : chunk;
     size += buf.length;
-    if (size > MAX_HTTP_BODY_BYTES) {
+    if (size > maxBytes) {
       throw new Error("BODY_TOO_LARGE");
     }
     chunks.push(buf);
   }
-  if (size === 0) return {};
-  const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8")) as unknown;
+  return Buffer.concat(chunks);
+}
+
+async function readJsonBody(req: IncomingMessage, maxBytes = MAX_HTTP_BODY_BYTES): Promise<Record<string, unknown>> {
+  const raw = await readRawBody(req, maxBytes);
+  if (raw.length === 0) return {};
+  const parsed = JSON.parse(raw.toString("utf8")) as unknown;
   if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
     throw new Error("INVALID_JSON");
   }
   return parsed as Record<string, unknown>;
 }
 
-/**
- * §9: Strip tracker.position for helpers (sensitive location data).
- */
-function sanitizeStateForPrincipal(state: unknown, principal: Principal): unknown {
-  if (principal.role === "owner" || !state || typeof state !== "object") return state;
-  const copy = structuredClone(state) as Record<string, unknown>;
-  if (copy.tracker && typeof copy.tracker === "object") {
-    (copy.tracker as Record<string, unknown>).position = null;
-  }
-  return copy;
+async function readFormBody(req: IncomingMessage): Promise<URLSearchParams> {
+  const raw = await readRawBody(req, MAX_HTTP_BODY_BYTES);
+  return new URLSearchParams(raw.toString("utf8"));
 }
 
 function formatDevice(row: DeviceRow, principal: Principal) {
   const description = row.description_json ? JSON.parse(row.description_json) : null;
   const rawState = row.state_json ? JSON.parse(row.state_json) : null;
+  const isBridged = row.bridge_source !== null;
   const result: Record<string, unknown> = {
     device_id: row.device_id,
     name: row.name,
     availability: row.availability,
     description,
-    state: sanitizeStateForPrincipal(rawState, principal),
+    state: sanitizeStateForPrincipal(rawState, principal.role),
     created_at: row.created_at,
     updated_at: row.updated_at,
   };
+  if (isBridged) {
+    result.bridged = true;
+    result.read_only = true;
+    result.conformance = "bridged, not conformant";
+    result.bridge_source = row.bridge_source;
+  }
   if (principal.role === "owner") {
     result.pet_ids = JSON.parse(row.pet_ids_json) as string[];
   }
@@ -99,6 +127,7 @@ function formatGrant(row: GrantRow) {
   return {
     grant_id: row.grant_id,
     helper_id: row.helper_id,
+    principal_type: row.principal_type === "assistant" ? "assistant" : "helper",
     device_ids: JSON.parse(row.device_ids_json) as string[],
     actions: JSON.parse(row.actions_json) as string[],
     not_before: row.not_before,
@@ -108,9 +137,233 @@ function formatGrant(row: GrantRow) {
   };
 }
 
+function formatFeedRequest(row: FeedRequestRow, nowMs: number, publicUrl?: string) {
+  const baseUrl = publicUrl ? publicUrl.replace(/\/$/, "") : "";
+  return {
+    request_id: row.request_id,
+    device_id: row.device_id,
+    amount_g: row.amount_g,
+    reason: row.reason,
+    assistant_id: row.assistant_id,
+    status: effectiveFeedRequestStatus(row, nowMs),
+    created_at: row.created_at,
+    expires_at: row.expires_at,
+    confirmed_at: row.confirmed_at,
+    denied_at: row.denied_at,
+    confirmed_by: row.confirmed_by_json ? JSON.parse(row.confirmed_by_json) : null,
+    command_id: row.command_id,
+    confirm_url: `${baseUrl}/confirm/${row.request_id}`,
+  };
+}
+
+function effectiveFeedRequestStatus(row: FeedRequestRow, nowMs: number): string {
+  if (row.status === "pending" && nowMs >= Date.parse(row.expires_at)) return "expired";
+  return row.status;
+}
+
 export function createGatewayServer(options: GatewayServerOptions): Server {
-  const { db, mqtt, auth, schemas, signingKey, publicBrokerUrl, caCertPem } = options;
+  const { db, mqtt, auth, schemas, signingKey, publicBrokerUrl, caCertPem, publicUrl, onFeedRequestCreated } = options;
+  const ownerId = options.ownerId ?? "usr_owner_local";
   const nowFn = options.now ?? (() => Date.now());
+
+  type DecisionAuthResult =
+    | { ok: true; principal: Principal | null; expectedCodeHash?: string }
+    | { ok: false; status: number; code: string; message: string };
+
+  function resolveDecisionAuth(
+    requestId: string,
+    authHeader: string | undefined,
+    codeInput: string | undefined,
+  ): DecisionAuthResult {
+    if (authHeader !== undefined) {
+      const principal = auth.authenticate(authHeader);
+      if (!principal) {
+        return { ok: false, status: 401, code: "unauthorized", message: "Valid bearer token required" };
+      }
+      if (principal.role === "assistant") {
+        return { ok: false, status: 403, code: "forbidden", message: "Assistants cannot confirm or deny feed requests" };
+      }
+      if (!hasAction(principal, "feed")) {
+        return { ok: false, status: 403, code: "forbidden", message: "Feed action required to confirm or deny requests" };
+      }
+      const existing = db.getFeedRequest(requestId);
+      if (!existing || !canAccessDevice(principal, existing.device_id)) {
+        return { ok: false, status: 404, code: "not_found", message: "Feed request not found" };
+      }
+      return { ok: true, principal };
+    }
+
+    const code = typeof codeInput === "string" ? codeInput.trim() : "";
+    if (!code) {
+      return {
+        ok: false,
+        status: 401,
+        code: "unauthorized",
+        message: "Provide an owner/helper bearer token or the one-time confirmation code",
+      };
+    }
+    return { ok: true, principal: null, expectedCodeHash: sha256Hex(code) };
+  }
+
+  async function executeConfirm(
+    requestId: string,
+    decisionAuth: Extract<DecisionAuthResult, { ok: true }>,
+  ): Promise<
+    | { ok: true; status: 202; data: Record<string, unknown> }
+    | { ok: false; status: number; code: string; message: string; command_id?: string }
+  > {
+    if (!mqtt.isConnected) {
+      return { ok: false, status: 503, code: "broker_unavailable", message: "MQTT broker is unavailable" };
+    }
+
+    const nowMs = nowFn();
+    const nowIso = formatUtcTimestamp(nowMs);
+    let publishedCommand: Record<string, unknown> | null = null;
+
+    const confirmedBy =
+      decisionAuth.principal === null
+        ? { type: "owner" as const, id: ownerId }
+        : decisionAuth.principal.role === "owner"
+          ? { type: "owner" as const, id: decisionAuth.principal.id }
+          : {
+              type: "helper" as const,
+              id: decisionAuth.principal.id,
+              grant_id: decisionAuth.principal.grant_id,
+            };
+
+    const result = db.confirmFeedRequest({
+      requestId,
+      nowMs,
+      nowIso,
+      expectedCodeHash: decisionAuth.expectedCodeHash,
+      buildCommand: (row) => {
+        if (decisionAuth.principal && !canAccessDevice(decisionAuth.principal, row.device_id)) {
+          return null;
+        }
+        let expiresAtMs = Math.min(nowMs + DEFAULT_COMMAND_TTL_S * 1000, Date.parse(row.expires_at));
+        if (decisionAuth.principal?.role === "helper") {
+          expiresAtMs = Math.min(expiresAtMs, decisionAuth.principal.expires_at_ms);
+        }
+        if (row.grant_id !== null) {
+          const originGrant = db.getGrantById(row.grant_id);
+          if (!originGrant) return null;
+          expiresAtMs = Math.min(expiresAtMs, Date.parse(originGrant.expires_at));
+        }
+        if (!Number.isFinite(expiresAtMs) || expiresAtMs <= nowMs) {
+          return null;
+        }
+
+        const commandId = randomId("cmd", 12);
+        const command: Record<string, unknown> = {
+          aipap_version: "0.2",
+          device_id: row.device_id,
+          command_id: commandId,
+          type: "feeder.feed",
+          actor: { type: "assistant", id: row.assistant_id },
+          confirmed_by: confirmedBy,
+          issued_at: nowIso,
+          expires_at: formatUtcTimestamp(expiresAtMs),
+          params: { amount_g: row.amount_g },
+        };
+        if (!schemas.command(command)) {
+          throw new Error("COMMAND_SCHEMA_INVALID");
+        }
+        publishedCommand = command;
+        return {
+          command_id: commandId,
+          type: "feeder.feed",
+          actor_type: "assistant",
+          actor_id: row.assistant_id,
+          grant_id: row.grant_id,
+          confirmed_by_json: JSON.stringify(confirmedBy),
+          payload_json: JSON.stringify(command),
+          issued_at: command.issued_at as string,
+          expires_at: command.expires_at as string,
+        };
+      },
+    });
+
+    if (result.outcome === "not_found") {
+      return { ok: false, status: 404, code: "not_found", message: "Feed request not found" };
+    }
+    if (result.outcome === "already_handled") {
+      return { ok: false, status: 409, code: "already_handled", message: `Feed request already ${result.status}` };
+    }
+    if (result.outcome === "expired") {
+      return { ok: false, status: 410, code: "expired", message: "Feed request expired" };
+    }
+    if (result.outcome === "grant_inactive") {
+      return { ok: false, status: 410, code: "grant_inactive", message: "Associated grant is no longer active" };
+    }
+    if (result.outcome === "invalid_code") {
+      return { ok: false, status: 403, code: "invalid_code", message: "Invalid one-time confirmation code" };
+    }
+    if (result.outcome === "read_only") {
+      return {
+        ok: false,
+        status: 403,
+        code: "not_allowed",
+        message: "Bridged device is read-only and not conformant; commands are disabled",
+      };
+    }
+
+    const cmd = publishedCommand!;
+    try {
+      await mqtt.publishCommand(cmd);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "MQTT broker is unavailable";
+      // §4.5 & §7: Do not roll back or issue a new command_id; outcome is unknown.
+      return {
+        ok: false,
+        status: 503,
+        code: "broker_unavailable",
+        message: `${msg} (outcome unknown; do not retry blindly)`,
+        command_id: cmd.command_id as string,
+      };
+    }
+
+    return {
+      ok: true,
+      status: 202,
+      data: {
+        ...formatFeedRequest(result.request, nowMs, publicUrl),
+        command: cmd,
+      },
+    };
+  }
+
+  function executeDeny(
+    requestId: string,
+    decisionAuth: Extract<DecisionAuthResult, { ok: true }>,
+  ):
+    | { ok: true; status: 200; data: Record<string, unknown> }
+    | { ok: false; status: number; code: string; message: string } {
+    const nowMs = nowFn();
+    const nowIso = formatUtcTimestamp(nowMs);
+    const result = db.denyFeedRequest({
+      requestId,
+      nowMs,
+      nowIso,
+      expectedCodeHash: decisionAuth.expectedCodeHash,
+    });
+    if (result.outcome === "not_found") {
+      return { ok: false, status: 404, code: "not_found", message: "Feed request not found" };
+    }
+    if (result.outcome === "already_handled") {
+      return { ok: false, status: 409, code: "already_handled", message: `Feed request already ${result.status}` };
+    }
+    if (result.outcome === "expired") {
+      return { ok: false, status: 410, code: "expired", message: "Feed request expired" };
+    }
+    if (result.outcome === "invalid_code") {
+      return { ok: false, status: 403, code: "invalid_code", message: "Invalid one-time confirmation code" };
+    }
+    return {
+      ok: true,
+      status: 200,
+      data: formatFeedRequest(result.request, nowMs, publicUrl),
+    };
+  }
 
   const server = createServer(async (req, res) => {
     try {
@@ -143,10 +396,247 @@ export function createGatewayServer(options: GatewayServerOptions): Server {
         return;
       }
 
-      // All other endpoints require a valid owner or active helper bearer token.
+      // Human confirmation page for pending assistant feed requests (§7).
+      const confirmPageMatch = /^\/confirm\/([A-Za-z0-9_-]{8,64})$/.exec(pathname);
+      if (confirmPageMatch) {
+        const requestId = confirmPageMatch[1]!;
+        if (method === "GET") {
+          const row = db.getFeedRequest(requestId);
+          if (!row) {
+            sendHtml(res, 404, renderConfirmErrorPage("Request not found", "No feed request matches this ID."));
+            return;
+          }
+          const device = db.getDevice(row.device_id);
+          const effectiveStatus = effectiveFeedRequestStatus(row, nowFn());
+          sendHtml(
+            res,
+            200,
+            renderConfirmPage({
+              request: row,
+              deviceName: device?.name ?? row.device_id,
+              effectiveStatus,
+            }),
+          );
+          return;
+        }
+        if (method === "POST") {
+          const form = await readFormBody(req);
+          const token = form.get("token")?.trim() ?? "";
+          const code = form.get("code")?.trim() ?? "";
+          const action = form.get("action");
+          const rowBefore = db.getFeedRequest(requestId);
+          if (!rowBefore) {
+            sendHtml(res, 404, renderConfirmErrorPage("Request not found", "No feed request matches this ID."));
+            return;
+          }
+          const device = db.getDevice(rowBefore.device_id);
+          const deviceName = device?.name ?? rowBefore.device_id;
+
+          const authHeader = token ? `Bearer ${token}` : req.headers.authorization;
+          const decisionAuth = resolveDecisionAuth(requestId, authHeader, code || undefined);
+          if (!decisionAuth.ok) {
+            sendHtml(
+              res,
+              decisionAuth.status,
+              renderConfirmPage({
+                request: rowBefore,
+                deviceName,
+                effectiveStatus: effectiveFeedRequestStatus(rowBefore, nowFn()),
+                notice: { kind: "err", text: decisionAuth.message },
+              }),
+            );
+            return;
+          }
+
+          if (action === "deny") {
+            const denied = executeDeny(requestId, decisionAuth);
+            const rowAfter = db.getFeedRequest(requestId) ?? rowBefore;
+            sendHtml(
+              res,
+              denied.ok ? 200 : denied.status,
+              renderConfirmPage({
+                request: rowAfter,
+                deviceName,
+                effectiveStatus: effectiveFeedRequestStatus(rowAfter, nowFn()),
+                notice: denied.ok
+                  ? { kind: "warn", text: "Feed request denied. No command was sent." }
+                  : { kind: "err", text: denied.message },
+              }),
+            );
+            return;
+          }
+
+          if (action === "confirm") {
+            const confirmed = await executeConfirm(requestId, decisionAuth);
+            const rowAfter = db.getFeedRequest(requestId) ?? rowBefore;
+            sendHtml(
+              res,
+              confirmed.ok ? 200 : confirmed.status,
+              renderConfirmPage({
+                request: rowAfter,
+                deviceName,
+                effectiveStatus: effectiveFeedRequestStatus(rowAfter, nowFn()),
+                notice: confirmed.ok
+                  ? {
+                      kind: "ok",
+                      text: `Confirmed once. Command ${rowAfter.command_id} sent to device (device limits still apply).`,
+                    }
+                  : { kind: "err", text: confirmed.message },
+              }),
+            );
+            return;
+          }
+
+          sendHtml(
+            res,
+            400,
+            renderConfirmPage({
+              request: rowBefore,
+              deviceName,
+              effectiveStatus: effectiveFeedRequestStatus(rowBefore, nowFn()),
+              notice: { kind: "err", text: "Unknown form action." },
+            }),
+          );
+          return;
+        }
+      }
+
+      // One-time code OR human bearer token confirmation/denial API (§7).
+      const feedDecisionMatch = /^\/v1\/feed-requests\/([A-Za-z0-9_-]{8,64})\/(confirm|deny)$/.exec(pathname);
+      if (method === "POST" && feedDecisionMatch) {
+        const [, requestId, decision] = feedDecisionMatch;
+        const body = await readJsonBody(req);
+        const codeInput = typeof body.code === "string" ? body.code : undefined;
+        const decisionAuth = resolveDecisionAuth(requestId!, req.headers.authorization, codeInput);
+        if (!decisionAuth.ok) {
+          sendError(res, decisionAuth.status, decisionAuth.code, decisionAuth.message);
+          return;
+        }
+        if (decision === "deny") {
+          const denied = executeDeny(requestId!, decisionAuth);
+          if (!denied.ok) {
+            sendError(res, denied.status, denied.code, denied.message);
+            return;
+          }
+          sendJson(res, denied.status, denied.data);
+          return;
+        }
+        const confirmed = await executeConfirm(requestId!, decisionAuth);
+        if (!confirmed.ok) {
+          sendJson(res, confirmed.status, {
+            error: {
+              code: confirmed.code,
+              message: confirmed.message,
+              ...(confirmed.command_id ? { command_id: confirmed.command_id } : {}),
+            },
+          });
+          return;
+        }
+        sendJson(res, confirmed.status, confirmed.data);
+        return;
+      }
+
+      // MCP Streamable HTTP endpoint (stateless). Accepts assistant grants only (§7).
+      if (pathname === "/mcp") {
+        const principal = auth.authenticate(req.headers.authorization);
+        if (!principal) {
+          sendError(res, 401, "unauthorized", "Valid bearer token required");
+          return;
+        }
+        if (principal.role !== "assistant") {
+          sendError(
+            res,
+            403,
+            "forbidden",
+            "MCP requires an assistant grant (principal_type: 'assistant'). Create one with POST /v1/grants so the assistant cannot confirm its own requests.",
+          );
+          return;
+        }
+        if (method !== "POST") {
+          sendJson(
+            res,
+            405,
+            {
+              jsonrpc: "2.0",
+              error: { code: -32000, message: "Method not allowed. Use POST /mcp." },
+              id: null,
+            },
+            { allow: "POST" },
+          );
+          return;
+        }
+        const body = await readJsonBody(req, MAX_MCP_BODY_BYTES);
+        // Re-check auth after async body read in case grant was revoked mid-request.
+        const currentPrincipal = auth.authenticate(req.headers.authorization);
+        if (!currentPrincipal) {
+          sendError(res, 401, "unauthorized", "Valid bearer token required");
+          return;
+        }
+        if (currentPrincipal.role !== "assistant") {
+          sendError(
+            res,
+            403,
+            "forbidden",
+            "MCP requires an assistant grant (principal_type: 'assistant').",
+          );
+          return;
+        }
+        await handleMcpPostRequest({
+          req,
+          res,
+          parsedBody: body,
+          principal: currentPrincipal,
+          options: {
+            db,
+            auth,
+            publicUrl,
+            now: nowFn,
+            onFeedRequestCreated,
+          },
+        });
+        return;
+      }
+
+      // All other endpoints require a valid owner, helper, or assistant bearer token.
       const principal = auth.authenticate(req.headers.authorization);
       if (!principal) {
         sendError(res, 401, "unauthorized", "Valid bearer token required");
+        return;
+      }
+
+      // --- Pending feed requests (human read endpoints) ---
+      if (method === "GET" && pathname === "/v1/feed-requests") {
+        if (principal.role === "assistant" || !hasAction(principal, "feed")) {
+          sendError(res, 403, "forbidden", "Owner or helper with feed action required");
+          return;
+        }
+        const nowMs = nowFn();
+        const nowIso = formatUtcTimestamp(nowMs);
+        const statusParam = url.searchParams.get("status") ?? undefined;
+        const allowedStatuses = new Set(["pending", "confirmed", "denied", "expired"]);
+        const statusFilter = statusParam && allowedStatuses.has(statusParam) ? statusParam : undefined;
+        const rows =
+          principal.role === "owner"
+            ? db.listFeedRequests(undefined, statusFilter, nowIso)
+            : db.listFeedRequests(principal.device_ids, statusFilter, nowIso);
+        sendJson(res, 200, {
+          feed_requests: rows.map((r) => formatFeedRequest(r, nowMs, publicUrl)),
+        });
+        return;
+      }
+
+      const feedReqMatch = /^\/v1\/feed-requests\/([A-Za-z0-9_-]{8,64})$/.exec(pathname);
+      if (method === "GET" && feedReqMatch) {
+        if (principal.role === "assistant" || !hasAction(principal, "feed")) {
+          sendError(res, 403, "forbidden", "Owner or helper with feed action required");
+          return;
+        }
+        const row = db.getFeedRequest(feedReqMatch[1]!);
+        if (!row || !canAccessDevice(principal, row.device_id)) {
+          sendError(res, 404, "not_found", "Feed request not found");
+          return;
+        }
+        sendJson(res, 200, formatFeedRequest(row, nowFn(), publicUrl));
         return;
       }
 
@@ -222,7 +712,9 @@ export function createGatewayServer(options: GatewayServerOptions): Server {
             sendError(res, 404, "not_found", "Device not found");
             return;
           }
-          await mqtt.brokerAdmin.revokeDevice(deviceId);
+          if (row.bridge_source === null) {
+            await mqtt.brokerAdmin.revokeDevice(deviceId);
+          }
           db.unpairDevice(deviceId, formatUtcTimestamp(nowFn()));
           sendJson(res, 200, { device_id: deviceId, unpaired: true });
           return;
@@ -267,11 +759,11 @@ export function createGatewayServer(options: GatewayServerOptions): Server {
           return;
         }
         const sinceSeq = Number(url.searchParams.get("since_seq") ?? "0") || 0;
-        const limit = Number(url.searchParams.get("limit") ?? "100") || 100;
-        // §9: Omit tracker.zone events for helpers (location data).
+        const limit = Math.min(Number(url.searchParams.get("limit") ?? "100") || 100, 500);
+        // §9 & SPEC §18: Omit tracker.zone events for helpers/assistants; strip exact pet weight for assistants.
         const rows = db.listEvents(deviceId, sinceSeq, limit, principal.role !== "owner");
         sendJson(res, 200, {
-          events: rows.map((r) => JSON.parse(r.payload_json)),
+          events: rows.map((r) => sanitizeEventForPrincipal(JSON.parse(r.payload_json), principal.role)),
         });
         return;
       }
@@ -311,6 +803,15 @@ export function createGatewayServer(options: GatewayServerOptions): Server {
           sendError(res, 404, "not_found", "Device not found");
           return;
         }
+        if (device.bridge_source !== null) {
+          sendError(
+            res,
+            403,
+            "not_allowed",
+            "Bridged device is read-only and not conformant; commands are disabled",
+          );
+          return;
+        }
 
         const body = await readJsonBody(req);
         // §6: Re-check grant and device after async body read in case access was revoked mid-request.
@@ -318,8 +819,18 @@ export function createGatewayServer(options: GatewayServerOptions): Server {
           sendError(res, 401, "unauthorized", "Valid bearer token required");
           return;
         }
-        if (!db.getDevice(deviceId)) {
+        const currentDevice = db.getDevice(deviceId);
+        if (!currentDevice) {
           sendError(res, 404, "not_found", "Device not found");
+          return;
+        }
+        if (currentDevice.bridge_source !== null) {
+          sendError(
+            res,
+            403,
+            "not_allowed",
+            "Bridged device is read-only and not conformant; commands are disabled",
+          );
           return;
         }
         // §4.4: Gateway sets actor from authenticated credential, never caller-supplied value.
@@ -486,7 +997,7 @@ export function createGatewayServer(options: GatewayServerOptions): Server {
           return;
         }
         if (
-          principal.role === "helper" &&
+          principal.role !== "owner" &&
           !hasAction(principal, "read") &&
           row.grant_id !== principal.grant_id
         ) {
@@ -514,11 +1025,18 @@ export function createGatewayServer(options: GatewayServerOptions): Server {
         }
         const body = await readJsonBody(req);
         const helperId = body.helper_id;
+        const principalTypeRaw = body.principal_type !== undefined ? body.principal_type : "helper";
         const deviceIds = body.device_ids;
         const actions = body.actions;
         const expiresAt = body.expires_at;
         const nowMs = nowFn();
         const notBefore = body.not_before !== undefined ? body.not_before : formatUtcTimestamp(nowMs);
+
+        if (principalTypeRaw !== "helper" && principalTypeRaw !== "assistant") {
+          sendError(res, 400, "invalid", "principal_type must be 'helper' or 'assistant'");
+          return;
+        }
+        const principalType: GrantPrincipalType = principalTypeRaw;
 
         if (typeof helperId !== "string" || !MESSAGE_ID_RE.test(helperId)) {
           sendError(res, 400, "invalid", "helper_id must match ^[A-Za-z0-9_-]{8,64}$");
@@ -532,12 +1050,20 @@ export function createGatewayServer(options: GatewayServerOptions): Server {
           sendError(res, 400, "invalid", "device_ids must be a non-empty array of device ids");
           return;
         }
+        const allowedActions = principalType === "assistant" ? ["read", "feed_request"] : ["read", "feed"];
         if (
           !Array.isArray(actions) ||
           actions.length === 0 ||
-          !actions.every((a) => a === "read" || a === "feed")
+          !actions.every((a) => typeof a === "string" && allowedActions.includes(a))
         ) {
-          sendError(res, 400, "invalid", "actions must contain 'read' and/or 'feed'");
+          sendError(
+            res,
+            400,
+            "invalid",
+            principalType === "assistant"
+              ? "assistant actions must contain 'read' and/or 'feed_request'"
+              : "actions must contain 'read' and/or 'feed'",
+          );
           return;
         }
         const notBeforeMs = parseStrictUtcTimestamp(notBefore);
@@ -569,6 +1095,7 @@ export function createGatewayServer(options: GatewayServerOptions): Server {
         db.createGrant({
           grant_id: grantId,
           helper_id: helperId,
+          principal_type: principalType,
           token_hash: tokenHash,
           device_ids: [...new Set(deviceIds)],
           actions: [...new Set(actions)],
@@ -581,6 +1108,7 @@ export function createGatewayServer(options: GatewayServerOptions): Server {
           grant_id: grantId,
           token,
           helper_id: helperId,
+          principal_type: principalType,
           device_ids: [...new Set(deviceIds)],
           actions: [...new Set(actions)],
           not_before: notBefore as string,

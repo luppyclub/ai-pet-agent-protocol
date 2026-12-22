@@ -1,6 +1,6 @@
 # AIPAP Device Profile 0.2
 
-Status: **Draft, `planned`**. A self-hosted reference gateway (`cloud/`) and virtual feeder simulator (`simulator/`) implement the feeder subset for local testing, and a [prototype feeder firmware](../firmware/README.md) has not been tested on real hardware. No Luppy service implements this profile yet. The JSON Schemas and examples are checked by `npm run validate`; that check does not exercise a real device.
+Status: **Draft, `planned`**. A self-hosted reference gateway (`cloud/`) and virtual feeder simulator (`simulator/`) implement the feeder subset, MCP tools, and human-confirmed feed requests for local testing ([DEMO.md](DEMO.md)), and a [prototype feeder firmware](../firmware/README.md) has not been tested on real hardware. No Luppy service implements this profile yet. The JSON Schemas and examples are checked by `npm run validate`; that check does not exercise a real device.
 
 The profile lets a pet feeder, fountain, litter box, scale, or tracker from any maker speak one open language: it keeps working without the internet, and an AI assistant or a temporary helper can use it within limits the device itself enforces. It is an optional addition to [AIPAP 0.1](../SPEC.md) and changes no 0.1 message.
 
@@ -177,8 +177,9 @@ The gateway holds grants; devices do not store them.
 | --- | --- |
 | `grant_id` | Identifier sent in commands |
 | `helper_id` | Who received access |
+| `principal_type` | `helper` (default) or `assistant` |
 | `device_ids` | Only these devices are visible |
-| `actions` | `read`, `feed` |
+| `actions` | `read`, `feed` (helpers); `read`, `feed_request` (assistants — never direct `feed`) |
 | `not_before`, `expires_at` | Validity window; `expires_at` is mandatory |
 | `revoked_at` | Set when the owner revokes |
 
@@ -215,6 +216,7 @@ The gateway stores an assistant's feeding request as pending and publishes a com
 - The daily limit covers any rolling 24 hours: everything counted in the last 24 hours plus the new amount MUST NOT exceed `daily_max_g`, else `daily_limit`. One exception keeps a daily schedule from blocking itself: when checking a scheduled entry, the previous run of that same entry is ignored if it is more than 22 hours old.
 - Before the motor starts, the device records the time and the rounded amount in non-volatile memory. That record counts in full even if dispensing fails. Records stamped later than the current time (after a clock correction) still count. If another record cannot be stored: `busy`.
 - A jump of the clock MUST NOT shorten the window. While the device is powered it MUST compare the clock with a timer that cannot jump, and when they disagree (a wrong NTP answer, a corrected clock) move its stored times by the difference, so that their age stays the same. This covers dispense records, the last run of each schedule entry, and how long command ids are kept. Time spent without power can only be measured by the battery-backed clock: a wrong time that first appears after a restart without such a reading cannot be detected.
+- A clock that was ahead may be right only after a restart, with no jump to measure. At the first valid time after a restart, the device MUST look for stored times more than one hour ahead of the clock. It restamps those dispense records with the current time, so that they count for another 24 hours, except records that were already 24 hours older than the newest of them: these stay expired. The time of a stored command id that is ahead becomes the current time. For the schedule see §8.4. Differences of up to one hour are left as they are.
 - With `sensing: "weight"` the event says `measurement: "weighed"` and `amount_g` is the measured amount; record the larger of the requested and measured amounts against the limit. Otherwise `measurement` is `calibrated`: an estimate from the owner's calibration, which the firmware MUST let the owner check and adjust on the device.
 - `dispensed` means food left the hopper. It does not mean the pet ate it.
 
@@ -240,6 +242,7 @@ An entry is `entry_id`, a local `time` (`HH:MM`), and `amount_g`; it repeats eve
 - A time skipped by a daylight-saving change runs right after the gap; a repeated time runs the first time only.
 - If an entry could not start on time (power off, another dispense running), it runs when possible within 15 minutes. After that it is not caught up, and the device emits `feeder.skipped` with `missed` or `busy`. At most one such event is emitted per entry after an outage.
 - Times that passed before the schedule was stored are ignored.
+- If at the first valid time after a restart the last run of an entry, or the time the schedule was stored, is more than one hour ahead of the clock (§8.2), the device forgets the last run of that entry and treats the schedule as stored now: today's passed times are not caught up, later ones run. Up to one hour, the rule above still applies. The device cannot tell this from a clock that is wrongly behind after a restart: then a meal already served can be served again, within the limits.
 - A scheduled meal blocked by a limit or fault is skipped and reported, not reduced and not retried. Food given remotely or by button counts, so it can cause a later scheduled meal to be skipped.
 
 ### 8.5 Failed and interrupted dispensing
@@ -312,3 +315,21 @@ Example: [care-event-feeding.json](../examples/planned/devices/care-event-feedin
 - Anyone with physical access to a device can read or replace its firmware unless the hardware prevents it.
 - A device is not a guarantee that a pet is fed. Food can run out, jam, or go uneaten, and hardware can fail.
 - Firmware updates, calibration procedure, local setup screens, and the gateway's API are not specified here.
+
+## 13. Bridged devices (not conformant)
+
+Existing vendor devices that already run locally through third-party projects such as [petlibro-local](https://github.com/smcneece/petlibro-local) (MIT) may be exposed in the gateway as **read-only bridged devices**. The gateway does not replace `petlibro-local`; it passively subscribes to the local MQTT broker's `post` topics for supported dry-grain Petlibro feeders (`PLAF103`, `PLAF301`, `PLAF108`, `PLAF203`) as documented in `petlibro-local`'s `docs/mqtt-protocol.md`.
+
+Such a device is **bridged, not conformant** and MUST be marked with `conformance: "bridged, not conformant"`, `bridged: true`, and `read_only: true` in its device description, state, and gateway responses because it does not satisfy the mandatory rules in [§5](#5-safety-rules):
+
+- **Transport and keys.** Petlibro devices use plaintext MQTT on port 1883 without TLS and without per-device keys.
+- **No device-side AIPAP limits or expiry.** Vendor firmware does not enforce AIPAP portion/daily limits or expiring replay-safe commands.
+- **Units.** Vendor `GRAIN_OUTPUT_EVENT` reports portions (`actualGrainNum`), not grams. `amount_g` stays `null` unless the operator explicitly configures a calibration factor (`gramsPerPortion`).
+- **Read-only.** Feed and configuration commands (`POST /v1/devices/{id}/commands`, MCP `feed_request`, and `feed_requests/{id}/confirm`) are rejected with `not_allowed`. The bridge never publishes to vendor `sub` topics.
+- **No device-authenticated care events.** Because the feeder is not authenticated with a per-device key over TLS, the gateway does not sign `care_events` for bridged events (see [§10](#10-care-event-log)).
+- **Deduplication.** Completed `GRAIN_OUTPUT_EVENT` messages (`finished: true`, `actualGrainNum > 0`) are stored once in the gateway event log using a persistent deduplication key (`msgId` when present). Messages carrying `linkId` are ignored.
+- **Availability watchdog.** A bridged device is marked `offline` after 5 minutes without messages (including after a gateway restart), matching `petlibro-local`'s 300 s watchdog.
+
+No `petkit-local` (GPL-3.0) code is used or copied.
+
+Status: **not tested on real Petlibro hardware**. Verification covers automated tests built from the messages documented in `petlibro-local`.

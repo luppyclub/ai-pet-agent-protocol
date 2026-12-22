@@ -714,6 +714,113 @@ static void test_schedule_clock_correction_at_midnight() {
   }
 }
 
+// The clock was ahead, and the right time first appears after a restart.
+static void test_restart_after_clock_was_ahead() {
+  for (int days : {2, 400}) {
+    // The restart comes after or before today's meal time.
+    for (const char *restart : {"2026-12-22T09:00:00Z", "2026-12-22T07:00:00Z"}) {
+      FakePort port;
+      port.wall = at("2026-12-22T06:00:00Z") + days * 86400;
+      Feeder feeder(port, config());
+      feeder.begin();
+      CHECK_EQ(set_limits(port, feeder, 40, 60), "done");
+      CHECK_EQ(set_schedule(port, feeder, "UTC0", entry("breakfast", "08:00", 30)), "done");
+      while (port.motor_starts == 0)
+        step(port, feeder, 60);
+
+      port.wall = at(restart);
+      Feeder rebooted(port, config());
+      rebooted.begin();
+      step(port, rebooted, 0);
+      CHECK_EQ(port.motor_starts, 1);
+      // Today's meal is served only if its time is still to come.
+      int expected = port.wall < at("2026-12-22T08:00:00Z") ? 2 : 1;
+      run_until(port, rebooted, "2026-12-22T23:00:00Z");
+      CHECK_EQ(port.motor_starts, expected);
+      for (int day = 23; day <= 27; day++) {
+        run_until(port, rebooted, ("2026-12-" + std::to_string(day) + "T23:00:00Z").c_str());
+        CHECK_EQ(port.motor_starts, ++expected);
+      }
+      CHECK_EQ(pending_events(port, rebooted).back(), "dispensed");
+    }
+
+    // The daily limit is held for 24 hours from the restart, no less and no more.
+    FakePort port;
+    const int64_t real = port.wall;
+    port.wall = real + days * 86400;
+    Feeder feeder(port, config());
+    feeder.begin();
+    CHECK_EQ(set_limits(port, feeder, 40, 80), "done");
+    CHECK_EQ(feed(port, feeder, 40), "done");
+    port.elapse(2 * 86400);
+    CHECK_EQ(feed(port, feeder, 20), "done");  // takes the slot of the first one
+    CHECK_EQ(feed(port, feeder, 40), "done");
+    port.elapse(2 * 86400);
+    CHECK_EQ(feed(port, feeder, 40), "done");  // the 40 g of two days before is over
+
+    port.wall = real + 3600;
+    Feeder rebooted(port, config());
+    rebooted.begin();
+    rebooted.tick();
+    CHECK_EQ(used(rebooted, port), 40u);
+    CHECK_EQ(feed(port, rebooted, 40), "done");
+    CHECK_EQ(feed(port, rebooted, 5), "daily_limit");
+    port.elapse(86399);
+    CHECK_EQ(feed(port, rebooted, 5), "daily_limit");
+    port.elapse(1);
+    CHECK_EQ(feed(port, rebooted, 40), "done");
+    CHECK_EQ(feed(port, rebooted, 40), "done");
+  }
+}
+
+// Ids stored while the clock was ahead must not fill every slot until that date.
+static void test_restart_after_clock_was_ahead_frees_command_slots() {
+  FakePort port;
+  const int64_t real = port.wall;
+  Feeder feeder(port, config());
+  feeder.begin();
+  CHECK_EQ(set_limits(port, feeder, 40, 200), "done");
+  for (int i = 0; i < 45; i++) {
+    // The gateway has the right time, the device is 400 days ahead.
+    port.wall = real;
+    const std::string payload = command(port, new_id(), "feeder.feed", feed_params(10));
+    port.wall = real + 400 * 86400;
+    send(port, feeder, payload);
+  }
+
+  port.wall = real + 3600;
+  Feeder rebooted(port, config());
+  rebooted.begin();
+  rebooted.tick();
+  CHECK_EQ(feed(port, rebooted, 10), "done");
+}
+
+// A few seconds, or anything up to an hour, around midnight and through a restart.
+static void test_restart_with_small_correction_at_midnight() {
+  for (const char *time : {"00:00", "23:59"}) {
+    for (int correction : {-3500, -30, -5, 5, 90}) {
+      FakePort port;
+      port.wall = at("2026-12-22T12:00:00Z");
+      Feeder feeder(port, config());
+      feeder.begin();
+      CHECK_EQ(set_limits(port, feeder, 40, 200), "done");
+      CHECK_EQ(set_schedule(port, feeder, "UTC0", entry("night", time, 10)), "done");
+      while (port.motor_starts == 0)
+        step(port, feeder, 1800 - port.wall % 1800 > 60 ? 60 : 1);
+      port.wall += correction;
+      Feeder rebooted(port, config());
+      rebooted.begin();
+      step(port, rebooted, 0);
+      step(port, rebooted, 60);
+      run_until(port, rebooted, "2026-12-23T12:00:00Z");
+      CHECK_EQ(port.motor_starts, 1);
+      CHECK_EQ(pending_events(port, rebooted).back(), "dispensed");
+      run_until(port, rebooted, "2026-12-24T12:00:00Z");
+      CHECK_EQ(port.motor_starts, 2);
+    }
+  }
+}
+
 static void test_daylight_saving() {
   const char *zone = "CET-1CEST,M3.5.0,M10.5.0/3";
   PosixTz tz;
@@ -913,6 +1020,9 @@ int main(int argc, char **argv) {
       {"schedule after an outage", test_schedule_outage_and_limits},
       {"schedule waits while busy", test_schedule_waits_while_busy},
       {"clock correction at midnight", test_schedule_clock_correction_at_midnight},
+      {"restart after the clock was ahead", test_restart_after_clock_was_ahead},
+      {"restart after the clock was ahead frees command slots", test_restart_after_clock_was_ahead_frees_command_slots},
+      {"restart with a small correction at midnight", test_restart_with_small_correction_at_midnight},
       {"daylight saving", test_daylight_saving},
       {"jam", test_jam},
       {"motor cut off while the loop is blocked", test_motor_cut_off},

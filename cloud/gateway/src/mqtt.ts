@@ -162,6 +162,10 @@ export class GatewayMqtt {
 
   async publishCommand(command: Record<string, unknown>, timeoutMs = PUBLISH_TIMEOUT_MS): Promise<void> {
     const deviceId = command.device_id as string;
+    const targetDevice = this.db.getDevice(deviceId);
+    if (targetDevice && targetDevice.bridge_source !== null) {
+      throw new Error("Refusing to publish command to a read-only bridged device (not conformant)");
+    }
     if (!this.schemas.command(command)) {
       throw new Error("Refusing to publish command that fails JSON Schema validation");
     }

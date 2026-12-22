@@ -177,6 +177,7 @@ class Feeder {
 
  protected:
   bool sync_clock_(int64_t &now);
+  void drop_future_times_(int64_t now);
   void recover_();
   void settle_();
   bool persist_() { return this->port_.save_state(this->state_); }
