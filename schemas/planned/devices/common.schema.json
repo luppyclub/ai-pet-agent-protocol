@@ -1,0 +1,91 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/luppyclub/ai-pet-agent-protocol/main/schemas/planned/devices/common.schema.json",
+  "title": "Planned AIPAP device profile common definitions",
+  "description": "Definitions shared by the device profile 0.2 messages.",
+  "$comment": "Planned AIPAP extension; not implemented. See docs/DEVICES.md.",
+  "$defs": {
+    "version": {
+      "const": "0.2"
+    },
+    "deviceId": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{8,64}$"
+    },
+    "messageId": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{8,64}$"
+    },
+    "entryId": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{1,32}$"
+    },
+    "timestamp": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"
+    },
+    "nullableTimestamp": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/timestamp"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "grams": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 65535
+    },
+    "limits": {
+      "type": "object",
+      "properties": {
+        "portion_max_g": {
+          "$ref": "#/$defs/grams"
+        },
+        "daily_max_g": {
+          "$ref": "#/$defs/grams"
+        }
+      },
+      "required": ["portion_max_g", "daily_max_g"],
+      "additionalProperties": false
+    },
+    "schedule": {
+      "type": "object",
+      "properties": {
+        "timezone": {
+          "description": "POSIX TZ string, for example CET-1CEST,M3.5.0,M10.5.0/3",
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 64
+        },
+        "entries": {
+          "type": "array",
+          "maxItems": 16,
+          "items": {
+            "type": "object",
+            "properties": {
+              "entry_id": {
+                "$ref": "#/$defs/entryId"
+              },
+              "time": {
+                "type": "string",
+                "pattern": "^([01][0-9]|2[0-3]):[0-5][0-9]$"
+              },
+              "amount_g": {
+                "$ref": "#/$defs/grams"
+              }
+            },
+            "required": ["entry_id", "time", "amount_g"],
+            "additionalProperties": false
+          }
+        }
+      },
+      "required": ["timezone", "entries"],
+      "additionalProperties": false
+    }
+  }
+}

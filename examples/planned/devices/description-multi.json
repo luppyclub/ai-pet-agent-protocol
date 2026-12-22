@@ -1,0 +1,23 @@
+{
+  "aipap_version": "0.2",
+  "device_id": "dev_Bn4Wc8Ty1Hs6",
+  "firmware": {
+    "name": "example-firmware",
+    "version": "0.0.1"
+  },
+  "capabilities": {
+    "fountain": {
+      "water_sensor": true
+    },
+    "litter_box": {
+      "waste_sensor": true,
+      "weight_sensor": true
+    },
+    "scale": {
+      "resolution_g": 10
+    },
+    "tracker": {
+      "position": false
+    }
+  }
+}

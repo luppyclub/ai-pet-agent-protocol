@@ -1,0 +1,23 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/luppyclub/ai-pet-agent-protocol/main/schemas/planned/devices/event-ack.schema.json",
+  "title": "Planned AIPAP device event acknowledgement",
+  "description": "Gateway message on aipap/v0/{device_id}/event/ack after it has durably stored an event.",
+  "$comment": "Planned AIPAP extension; not implemented. See docs/DEVICES.md.",
+  "type": "object",
+  "properties": {
+    "aipap_version": {
+      "$ref": "common.schema.json#/$defs/version"
+    },
+    "device_id": {
+      "$ref": "common.schema.json#/$defs/deviceId"
+    },
+    "seq": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 4294967295
+    }
+  },
+  "required": ["aipap_version", "device_id", "seq"],
+  "additionalProperties": false
+}

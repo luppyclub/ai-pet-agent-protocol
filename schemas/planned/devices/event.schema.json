@@ -1,0 +1,336 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/luppyclub/ai-pet-agent-protocol/main/schemas/planned/devices/event.schema.json",
+  "title": "Planned AIPAP device event",
+  "description": "Message on aipap/v0/{device_id}/event.",
+  "$comment": "Planned AIPAP extension; not implemented. See docs/DEVICES.md.",
+  "type": "object",
+  "properties": {
+    "aipap_version": {
+      "$ref": "common.schema.json#/$defs/version"
+    },
+    "device_id": {
+      "$ref": "common.schema.json#/$defs/deviceId"
+    },
+    "seq": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 4294967295
+    },
+    "occurred_at": {
+      "$ref": "common.schema.json#/$defs/nullableTimestamp"
+    },
+    "type": {
+      "enum": [
+        "feeder.dispensed",
+        "feeder.skipped",
+        "feeder.failed",
+        "feeder.food_low",
+        "config.changed",
+        "fountain.water_low",
+        "fountain.filter_due",
+        "litter_box.visit",
+        "litter_box.waste_full",
+        "scale.reading",
+        "tracker.zone",
+        "tracker.battery_low"
+      ]
+    },
+    "data": {
+      "type": "object"
+    }
+  },
+  "required": ["aipap_version", "device_id", "seq", "occurred_at", "type", "data"],
+  "additionalProperties": false,
+  "allOf": [
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "feeder.dispensed"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "type": "object",
+        "properties": {
+          "occurred_at": {
+            "type": "string"
+          },
+          "data": {
+            "type": "object",
+            "properties": {
+              "source": {
+                "enum": ["schedule", "command", "button"]
+              },
+              "amount_g": {
+                "$ref": "common.schema.json#/$defs/grams"
+              },
+              "measurement": {
+                "enum": ["calibrated", "weighed"]
+              },
+              "entry_id": {
+                "$ref": "common.schema.json#/$defs/entryId"
+              },
+              "command_id": {
+                "$ref": "common.schema.json#/$defs/messageId"
+              },
+              "actor_type": {
+                "enum": ["owner", "helper", "assistant"]
+              }
+            },
+            "required": ["source", "amount_g", "measurement"],
+            "additionalProperties": false,
+            "allOf": [
+              {
+                "if": {
+                  "type": "object",
+                  "properties": {
+                    "source": {
+                      "const": "command"
+                    }
+                  },
+                  "required": ["source"]
+                },
+                "then": {
+                  "type": "object",
+                  "required": ["command_id", "actor_type"]
+                }
+              },
+              {
+                "if": {
+                  "type": "object",
+                  "properties": {
+                    "source": {
+                      "const": "schedule"
+                    }
+                  },
+                  "required": ["source"]
+                },
+                "then": {
+                  "type": "object",
+                  "required": ["entry_id"]
+                }
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "feeder.skipped"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "type": "object",
+        "properties": {
+          "data": {
+            "type": "object",
+            "properties": {
+              "entry_id": {
+                "$ref": "common.schema.json#/$defs/entryId"
+              },
+              "reason": {
+                "enum": ["missed", "limits_unset", "fault", "busy", "below_step", "portion_limit", "daily_limit"]
+              }
+            },
+            "required": ["entry_id", "reason"],
+            "additionalProperties": false
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "feeder.failed"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "type": "object",
+        "properties": {
+          "data": {
+            "type": "object",
+            "properties": {
+              "source": {
+                "enum": ["schedule", "command", "button"]
+              },
+              "reason": {
+                "enum": ["jam", "motor", "empty", "sensor", "interrupted"]
+              },
+              "entry_id": {
+                "$ref": "common.schema.json#/$defs/entryId"
+              },
+              "command_id": {
+                "$ref": "common.schema.json#/$defs/messageId"
+              },
+              "dispensed_g": {
+                "description": "null when the device cannot tell",
+                "oneOf": [
+                  {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 65535
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            },
+            "required": ["source", "reason", "dispensed_g"],
+            "additionalProperties": false
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "config.changed"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "type": "object",
+        "properties": {
+          "data": {
+            "type": "object",
+            "properties": {
+              "changed": {
+                "enum": ["limits", "schedule"]
+              },
+              "command_id": {
+                "$ref": "common.schema.json#/$defs/messageId"
+              }
+            },
+            "required": ["changed", "command_id"],
+            "additionalProperties": false
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "litter_box.visit"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "type": "object",
+        "properties": {
+          "data": {
+            "type": "object",
+            "properties": {
+              "duration_s": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "weight_g": {
+                "type": "integer",
+                "minimum": 0
+              }
+            },
+            "required": ["duration_s"],
+            "additionalProperties": false
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "scale.reading"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "type": "object",
+        "properties": {
+          "data": {
+            "type": "object",
+            "properties": {
+              "weight_g": {
+                "type": "integer",
+                "minimum": 0
+              }
+            },
+            "required": ["weight_g"],
+            "additionalProperties": false
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "tracker.zone"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "type": "object",
+        "properties": {
+          "data": {
+            "type": "object",
+            "properties": {
+              "zone_id": {
+                "$ref": "common.schema.json#/$defs/entryId"
+              },
+              "transition": {
+                "enum": ["enter", "exit"]
+              }
+            },
+            "required": ["zone_id", "transition"],
+            "additionalProperties": false
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "enum": ["feeder.food_low", "fountain.water_low", "fountain.filter_due", "litter_box.waste_full", "tracker.battery_low"]
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "type": "object",
+        "properties": {
+          "data": {
+            "type": "object",
+            "additionalProperties": false
+          }
+        }
+      }
+    }
+  ]
+}

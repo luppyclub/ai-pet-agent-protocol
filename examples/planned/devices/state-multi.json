@@ -1,0 +1,22 @@
+{
+  "aipap_version": "0.2",
+  "device_id": "dev_Bn4Wc8Ty1Hs6",
+  "at": "2026-12-22T09:00:02Z",
+  "clock": "ok",
+  "events_pending": 1,
+  "events_dropped": 0,
+  "fountain": {
+    "water": "low",
+    "pump": "on"
+  },
+  "litter_box": {
+    "waste": "ok"
+  },
+  "scale": {
+    "weight_g": null
+  },
+  "tracker": {
+    "battery_pct": 80,
+    "position": null
+  }
+}

@@ -1,0 +1,116 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/luppyclub/ai-pet-agent-protocol/main/schemas/planned/devices/description.schema.json",
+  "title": "Planned AIPAP device description",
+  "description": "Retained message on aipap/v0/{device_id}/description.",
+  "$comment": "Planned AIPAP extension; not implemented. See docs/DEVICES.md.",
+  "type": "object",
+  "properties": {
+    "aipap_version": {
+      "$ref": "common.schema.json#/$defs/version"
+    },
+    "device_id": {
+      "$ref": "common.schema.json#/$defs/deviceId"
+    },
+    "manufacturer": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64
+    },
+    "model": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64
+    },
+    "firmware": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "version": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32
+        }
+      },
+      "required": ["name", "version"],
+      "additionalProperties": false
+    },
+    "capabilities": {
+      "type": "object",
+      "minProperties": 1,
+      "properties": {
+        "feeder": {
+          "type": "object",
+          "properties": {
+            "step_g": {
+              "$ref": "common.schema.json#/$defs/grams"
+            },
+            "ceiling": {
+              "$ref": "common.schema.json#/$defs/limits"
+            },
+            "schedule_max_entries": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 16
+            },
+            "sensing": {
+              "enum": ["none", "motor", "weight"]
+            }
+          },
+          "required": ["step_g", "ceiling", "schedule_max_entries", "sensing"],
+          "additionalProperties": false
+        },
+        "fountain": {
+          "type": "object",
+          "properties": {
+            "water_sensor": {
+              "type": "boolean"
+            }
+          },
+          "required": ["water_sensor"],
+          "additionalProperties": false
+        },
+        "litter_box": {
+          "type": "object",
+          "properties": {
+            "waste_sensor": {
+              "type": "boolean"
+            },
+            "weight_sensor": {
+              "type": "boolean"
+            }
+          },
+          "required": ["waste_sensor", "weight_sensor"],
+          "additionalProperties": false
+        },
+        "scale": {
+          "type": "object",
+          "properties": {
+            "resolution_g": {
+              "$ref": "common.schema.json#/$defs/grams"
+            }
+          },
+          "required": ["resolution_g"],
+          "additionalProperties": false
+        },
+        "tracker": {
+          "type": "object",
+          "properties": {
+            "position": {
+              "type": "boolean"
+            }
+          },
+          "required": ["position"],
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  "required": ["aipap_version", "device_id", "firmware", "capabilities"],
+  "additionalProperties": false
+}

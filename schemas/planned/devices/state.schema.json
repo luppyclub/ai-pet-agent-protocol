@@ -1,0 +1,178 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/luppyclub/ai-pet-agent-protocol/main/schemas/planned/devices/state.schema.json",
+  "title": "Planned AIPAP device state",
+  "description": "Retained message on aipap/v0/{device_id}/state.",
+  "$comment": "Planned AIPAP extension; not implemented. See docs/DEVICES.md.",
+  "type": "object",
+  "properties": {
+    "aipap_version": {
+      "$ref": "common.schema.json#/$defs/version"
+    },
+    "device_id": {
+      "$ref": "common.schema.json#/$defs/deviceId"
+    },
+    "at": {
+      "$ref": "common.schema.json#/$defs/nullableTimestamp"
+    },
+    "clock": {
+      "enum": ["ok", "unset"]
+    },
+    "events_pending": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "events_dropped": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "feeder": {
+      "type": "object",
+      "properties": {
+        "limits": {
+          "oneOf": [
+            {
+              "$ref": "common.schema.json#/$defs/limits"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "used_g": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "schedule": {
+          "oneOf": [
+            {
+              "$ref": "common.schema.json#/$defs/schedule"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "food": {
+          "enum": ["ok", "low", "empty", "unknown"]
+        },
+        "fault": {
+          "enum": [null, "jam", "motor", "sensor"]
+        }
+      },
+      "required": ["limits", "used_g", "schedule", "food", "fault"],
+      "additionalProperties": false
+    },
+    "fountain": {
+      "type": "object",
+      "properties": {
+        "water": {
+          "enum": ["ok", "low", "empty", "unknown"]
+        },
+        "pump": {
+          "enum": ["on", "off", "fault"]
+        }
+      },
+      "required": ["water", "pump"],
+      "additionalProperties": false
+    },
+    "litter_box": {
+      "type": "object",
+      "properties": {
+        "waste": {
+          "enum": ["ok", "full", "unknown"]
+        }
+      },
+      "required": ["waste"],
+      "additionalProperties": false
+    },
+    "scale": {
+      "type": "object",
+      "properties": {
+        "weight_g": {
+          "oneOf": [
+            {
+              "type": "integer",
+              "minimum": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": ["weight_g"],
+      "additionalProperties": false
+    },
+    "tracker": {
+      "type": "object",
+      "properties": {
+        "battery_pct": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 100
+        },
+        "position": {
+          "oneOf": [
+            {
+              "type": "object",
+              "properties": {
+                "lat": {
+                  "type": "number",
+                  "minimum": -90,
+                  "maximum": 90
+                },
+                "lon": {
+                  "type": "number",
+                  "minimum": -180,
+                  "maximum": 180
+                },
+                "accuracy_m": {
+                  "type": "number",
+                  "minimum": 0
+                },
+                "at": {
+                  "$ref": "common.schema.json#/$defs/timestamp"
+                }
+              },
+              "required": ["lat", "lon", "accuracy_m", "at"],
+              "additionalProperties": false
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": ["battery_pct", "position"],
+      "additionalProperties": false
+    }
+  },
+  "required": ["aipap_version", "device_id", "at", "clock", "events_pending", "events_dropped"],
+  "additionalProperties": false,
+  "if": {
+    "type": "object",
+    "properties": {
+      "clock": {
+        "const": "unset"
+      }
+    },
+    "required": ["clock"]
+  },
+  "then": {
+    "type": "object",
+    "properties": {
+      "at": {
+        "type": "null"
+      }
+    }
+  },
+  "else": {
+    "type": "object",
+    "properties": {
+      "at": {
+        "type": "string"
+      }
+    }
+  }
+}

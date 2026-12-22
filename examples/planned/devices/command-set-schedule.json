@@ -1,0 +1,27 @@
+{
+  "aipap_version": "0.2",
+  "device_id": "dev_7Qm2Xk9Lp4Ra",
+  "command_id": "cmd_example_owner_03",
+  "type": "feeder.set_schedule",
+  "actor": {
+    "type": "owner",
+    "id": "usr_example_owner"
+  },
+  "issued_at": "2026-12-22T09:00:00Z",
+  "expires_at": "2026-12-22T09:01:00Z",
+  "params": {
+    "timezone": "CET-1CEST,M3.5.0,M10.5.0/3",
+    "entries": [
+      {
+        "entry_id": "breakfast",
+        "time": "08:00",
+        "amount_g": 30
+      },
+      {
+        "entry_id": "dinner",
+        "time": "19:00",
+        "amount_g": 30
+      }
+    ]
+  }
+}

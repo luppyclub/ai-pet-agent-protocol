@@ -392,6 +392,8 @@ Tool descriptions for booking requests MUST state that they never charge money.
 
 Schema/example: `schemas/planned/care-event.schema.json`, `examples/planned/event.json`. Luppy MCP has no care-event tools or signature verification in the baseline.
 
+How a `feeding` event from a pet device is filled and signed by a gateway is proposed in the [device profile](docs/DEVICES.md#10-care-event-log).
+
 ## 16. Memory export
 
 `POST /aipap/export` with `memory:export` returns a self-contained signed JSON bundle containing `aipap_version`, `exported_at`, minimized `pet`, `events`, `preferences`, and `signature`.
@@ -439,3 +441,7 @@ These are planned target rules. Current implemented Luppy privacy boundaries and
 - Multi-pet households: bundle or independent bookings?
 - Does the care log need a `disputed` event type?
 - Can the AIPAP profile reuse current MCP names without ambiguous dual shapes?
+
+## 21. Pet device profile (0.2 draft)
+
+The [AIPAP Device Profile](docs/DEVICES.md) is an optional `planned` extension for feeders, fountains, litter boxes, scales, and trackers: MQTT transport and pairing, device messages, and mandatory safety rules. It has its own version, `0.2`, and changes no 0.1 message. Schemas and examples are in `schemas/planned/devices/` and `examples/planned/devices/`. Neither Luppy nor any device or gateway implements it yet.

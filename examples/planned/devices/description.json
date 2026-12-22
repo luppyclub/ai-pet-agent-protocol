@@ -1,0 +1,21 @@
+{
+  "aipap_version": "0.2",
+  "device_id": "dev_7Qm2Xk9Lp4Ra",
+  "manufacturer": "Example Maker",
+  "model": "Example Feeder",
+  "firmware": {
+    "name": "example-firmware",
+    "version": "0.0.1"
+  },
+  "capabilities": {
+    "feeder": {
+      "step_g": 5,
+      "ceiling": {
+        "portion_max_g": 60,
+        "daily_max_g": 200
+      },
+      "schedule_max_entries": 8,
+      "sensing": "motor"
+    }
+  }
+}

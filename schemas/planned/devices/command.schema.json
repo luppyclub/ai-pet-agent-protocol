@@ -1,0 +1,209 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/luppyclub/ai-pet-agent-protocol/main/schemas/planned/devices/command.schema.json",
+  "title": "Planned AIPAP device command",
+  "description": "Gateway message on aipap/v0/{device_id}/command. Never retained.",
+  "$comment": "Planned AIPAP extension; not implemented. See docs/DEVICES.md.",
+  "type": "object",
+  "properties": {
+    "aipap_version": {
+      "$ref": "common.schema.json#/$defs/version"
+    },
+    "device_id": {
+      "$ref": "common.schema.json#/$defs/deviceId"
+    },
+    "command_id": {
+      "$ref": "common.schema.json#/$defs/messageId"
+    },
+    "type": {
+      "enum": ["feeder.feed", "feeder.set_limits", "feeder.set_schedule"]
+    },
+    "actor": {
+      "type": "object",
+      "properties": {
+        "type": {
+          "enum": ["owner", "helper", "assistant"]
+        },
+        "id": {
+          "$ref": "common.schema.json#/$defs/messageId"
+        },
+        "grant_id": {
+          "$ref": "common.schema.json#/$defs/messageId"
+        }
+      },
+      "required": ["type", "id"],
+      "additionalProperties": false,
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "helper"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "type": "object",
+        "required": ["grant_id"]
+      }
+    },
+    "confirmed_by": {
+      "description": "Person who approved an assistant command",
+      "type": "object",
+      "properties": {
+        "type": {
+          "enum": ["owner", "helper"]
+        },
+        "id": {
+          "$ref": "common.schema.json#/$defs/messageId"
+        },
+        "grant_id": {
+          "$ref": "common.schema.json#/$defs/messageId"
+        }
+      },
+      "required": ["type", "id"],
+      "additionalProperties": false,
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "helper"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "type": "object",
+        "required": ["grant_id"]
+      }
+    },
+    "issued_at": {
+      "$ref": "common.schema.json#/$defs/timestamp"
+    },
+    "expires_at": {
+      "$ref": "common.schema.json#/$defs/timestamp"
+    },
+    "params": {
+      "type": "object"
+    }
+  },
+  "required": ["aipap_version", "device_id", "command_id", "type", "actor", "issued_at", "expires_at", "params"],
+  "additionalProperties": false,
+  "allOf": [
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "actor": {
+            "type": "object",
+            "properties": {
+              "type": {
+                "const": "assistant"
+              }
+            },
+            "required": ["type"]
+          }
+        },
+        "required": ["actor"]
+      },
+      "then": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "feeder.feed"
+          }
+        },
+        "required": ["confirmed_by"]
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "actor": {
+            "type": "object",
+            "properties": {
+              "type": {
+                "const": "helper"
+              }
+            },
+            "required": ["type"]
+          }
+        },
+        "required": ["actor"]
+      },
+      "then": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "feeder.feed"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "feeder.feed"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "type": "object",
+        "properties": {
+          "params": {
+            "type": "object",
+            "properties": {
+              "amount_g": {
+                "$ref": "common.schema.json#/$defs/grams"
+              }
+            },
+            "required": ["amount_g"],
+            "additionalProperties": false
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "feeder.set_limits"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "type": "object",
+        "properties": {
+          "params": {
+            "$ref": "common.schema.json#/$defs/limits"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "const": "feeder.set_schedule"
+          }
+        },
+        "required": ["type"]
+      },
+      "then": {
+        "type": "object",
+        "properties": {
+          "params": {
+            "$ref": "common.schema.json#/$defs/schedule"
+          }
+        }
+      }
+    }
+  ]
+}
