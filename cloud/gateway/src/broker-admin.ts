@@ -5,6 +5,13 @@ export interface BrokerAdmin {
   revokeDevice(deviceId: string): Promise<void>;
 }
 
+export interface DynsecResponseItem {
+  command?: string;
+  error?: string;
+  correlationData?: string;
+  data?: Record<string, unknown>;
+}
+
 /**
  * Configures Mosquitto Dynamic Security Plugin over $CONTROL/dynamic-security/v1
  * so every device gets its own credential and strict per-device topic ACLs
@@ -13,14 +20,23 @@ export interface BrokerAdmin {
 export class MosquittoDynsecAdmin implements BrokerAdmin {
   private readonly pending = new Map<
     string,
-    { resolve: () => void; reject: (err: Error) => void; timer: ReturnType<typeof setTimeout> }
+    {
+      resolve: (resp: DynsecResponseItem) => void;
+      reject: (err: Error) => void;
+      timer: ReturnType<typeof setTimeout>;
+    }
   >();
   private subscribed = false;
 
   constructor(private readonly client: MqttClient) {
+    // With clean sessions, broker subscriptions are cleared on disconnect.
+    this.client.on("close", () => {
+      this.subscribed = false;
+    });
+
     this.client.on("message", (topic, payload) => {
       if (topic !== "$CONTROL/dynamic-security/v1/response") return;
-      let parsed: { responses?: Array<{ command?: string; error?: string; correlationData?: string }> };
+      let parsed: { responses?: DynsecResponseItem[] };
       try {
         parsed = JSON.parse(payload.toString("utf8")) as typeof parsed;
       } catch {
@@ -36,7 +52,7 @@ export class MosquittoDynsecAdmin implements BrokerAdmin {
         if (resp.error && !resp.error.includes("already exists") && !resp.error.includes("not found")) {
           entry.reject(new Error(`Mosquitto dynsec ${resp.command ?? "cmd"} failed: ${resp.error}`));
         } else {
-          entry.resolve();
+          entry.resolve(resp);
         }
       }
     });
@@ -58,7 +74,7 @@ export class MosquittoDynsecAdmin implements BrokerAdmin {
   private async sendCommands(
     commands: Array<Record<string, unknown>>,
     correlationPrefix: string,
-  ): Promise<void> {
+  ): Promise<DynsecResponseItem[]> {
     await this.ensureSubscribed();
     const withIds: Array<Record<string, unknown> & { correlationData: string }> = commands.map(
       (cmd, idx) => ({
@@ -69,7 +85,7 @@ export class MosquittoDynsecAdmin implements BrokerAdmin {
 
     const waiters = withIds.map(
       (cmd) =>
-        new Promise<void>((resolve, reject) => {
+        new Promise<DynsecResponseItem>((resolve, reject) => {
           const id = cmd.correlationData;
           const timer = setTimeout(() => {
             this.pending.delete(id);
@@ -91,12 +107,28 @@ export class MosquittoDynsecAdmin implements BrokerAdmin {
       );
     });
 
-    await Promise.all(waiters);
+    return Promise.all(waiters);
   }
 
-  /** Ensures the gateway's own broker role has full aipap/v0/+/# access. */
-  async ensureGatewayRole(gatewayUsername: string): Promise<void> {
+  /**
+   * Ensures the gateway's own broker role has full aipap/v0/+/# access.
+   * Returns true if the role is active on the current connection, or false if
+   * addClientRole was sent (Mosquitto administratively disconnects the modified
+   * client so its updated ACLs take effect on the next reconnect).
+   */
+  async ensureGatewayRole(gatewayUsername: string): Promise<boolean> {
     const rolename = "aipap-gateway";
+    const [clientResp] = await this.sendCommands(
+      [{ command: "getClient", username: gatewayUsername }],
+      "gw-check",
+    );
+    const roles = (
+      (clientResp?.data?.client as { roles?: Array<{ rolename?: string }> } | undefined)?.roles ?? []
+    );
+    if (roles.some((r) => r.rolename === rolename)) {
+      return true;
+    }
+
     await this.sendCommands(
       [
         {
@@ -118,15 +150,28 @@ export class MosquittoDynsecAdmin implements BrokerAdmin {
             { acltype: "publishClientReceive", topic: "aipap/v0/+/reply", allow: true },
           ],
         },
-        {
-          command: "addClientRole",
-          username: gatewayUsername,
-          rolename,
-          priority: 1,
-        },
       ],
       "gw-role",
     );
+
+    // Fire addClientRole without waiting for its response: Mosquitto drops this
+    // client socket immediately upon modifying its roles, so the reconnect handler
+    // will verify the role is present via getClient.
+    this.client.publish(
+      "$CONTROL/dynamic-security/v1",
+      JSON.stringify({
+        commands: [
+          {
+            command: "addClientRole",
+            username: gatewayUsername,
+            rolename,
+            priority: 1,
+          },
+        ],
+      }),
+      { qos: 0 },
+    );
+    return false;
   }
 
   async provisionDevice(deviceId: string, password: string): Promise<void> {

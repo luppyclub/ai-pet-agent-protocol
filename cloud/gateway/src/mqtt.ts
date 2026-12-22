@@ -75,15 +75,25 @@ export class GatewayMqtt {
     });
 
     this.readyPromise = new Promise<void>((resolve, reject) => {
+      let settled = false;
+      let roleVerified = !(this.useMosquittoDynsec && this.brokerAdmin instanceof MosquittoDynsecAdmin);
       const timer = setTimeout(() => {
-        reject(new Error("Timed out connecting gateway to MQTT broker"));
+        if (!settled) {
+          settled = true;
+          reject(new Error("Timed out connecting gateway to MQTT broker"));
+        }
       }, 20_000);
 
-      this.client.once("connect", async () => {
+      this.client.on("connect", async () => {
         try {
           this.connected = true;
-          if (this.useMosquittoDynsec && this.brokerAdmin instanceof MosquittoDynsecAdmin) {
-            await this.brokerAdmin.ensureGatewayRole(this.username);
+          if (!roleVerified && this.brokerAdmin instanceof MosquittoDynsecAdmin) {
+            const roleActive = await this.brokerAdmin.ensureGatewayRole(this.username);
+            if (!roleActive) {
+              // Mosquitto disconnects this client after addClientRole; wait for reconnect.
+              return;
+            }
+            roleVerified = true;
           }
           await new Promise<void>((res, rej) => {
             this.client.subscribe(
@@ -101,28 +111,21 @@ export class GatewayMqtt {
               },
             );
           });
-          clearTimeout(timer);
-          resolve();
+          if (!settled) {
+            settled = true;
+            clearTimeout(timer);
+            resolve();
+          }
         } catch (err) {
-          clearTimeout(timer);
-          reject(err);
+          if (!settled) {
+            settled = true;
+            clearTimeout(timer);
+            reject(err);
+          }
         }
       });
     });
 
-    this.client.on("connect", () => {
-      this.connected = true;
-      this.client.subscribe(
-        [
-          "aipap/v0/+/availability",
-          "aipap/v0/+/description",
-          "aipap/v0/+/state",
-          "aipap/v0/+/event",
-          "aipap/v0/+/reply",
-        ],
-        { qos: 1 },
-      );
-    });
     this.client.on("close", () => {
       this.connected = false;
     });
