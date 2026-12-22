@@ -14,6 +14,7 @@ export function createInitialPersistentData(): FeederPersistentData {
     event_queue: [],
     limits: null,
     schedule: null,
+    schedule_set_at_ms: null,
     food: "ok",
     fault: null,
     command_cache: [],

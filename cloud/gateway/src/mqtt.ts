@@ -6,6 +6,14 @@ import type { DeviceSchemaValidators } from "./schemas.js";
 
 const MAX_PAYLOAD_BYTES = 4096;
 const TOPIC_RE = /^aipap\/v0\/([A-Za-z0-9_-]{8,64})\/(availability|description|state|event|reply)$/;
+const PUBLISH_TIMEOUT_MS = 5000;
+
+export class BrokerUnavailableError extends Error {
+  constructor(message = "MQTT broker is unavailable") {
+    super(message);
+    this.name = "BrokerUnavailableError";
+  }
+}
 
 export function formatUtcTimestamp(ms = Date.now()): string {
   const iso = new Date(ms).toISOString();
@@ -61,6 +69,7 @@ export class GatewayMqtt {
       rejectUnauthorized: true,
       minVersion: "TLSv1.2",
       reconnectPeriod: 1000,
+      queueQoSZero: false,
     };
     this.client = mqtt.connect(options.brokerUrl, connectOptions);
 
@@ -132,14 +141,26 @@ export class GatewayMqtt {
   }
 
   get isConnected(): boolean {
-    return this.connected;
+    return this.connected && this.client.connected;
   }
 
   waitUntilReady(): Promise<void> {
     return this.readyPromise;
   }
 
-  async publishCommand(command: Record<string, unknown>): Promise<void> {
+  private cancelUnsentPublish(messageId: number): void {
+    this.client.removeOutgoingMessage(messageId);
+    const queue = this.client.queue as Array<{ packet?: { messageId?: number } }> | undefined;
+    if (Array.isArray(queue)) {
+      for (let i = queue.length - 1; i >= 0; i -= 1) {
+        if (queue[i]?.packet?.messageId === messageId) {
+          queue.splice(i, 1);
+        }
+      }
+    }
+  }
+
+  async publishCommand(command: Record<string, unknown>, timeoutMs = PUBLISH_TIMEOUT_MS): Promise<void> {
     const deviceId = command.device_id as string;
     if (!this.schemas.command(command)) {
       throw new Error("Refusing to publish command that fails JSON Schema validation");
@@ -148,11 +169,44 @@ export class GatewayMqtt {
     if (Buffer.byteLength(payload, "utf8") > MAX_PAYLOAD_BYTES) {
       throw new Error("Command payload exceeds 4096 bytes");
     }
+    if (!this.isConnected) {
+      throw new BrokerUnavailableError();
+    }
+
     await new Promise<void>((resolve, reject) => {
+      let settled = false;
+      let messageId = -1;
+
+      const fail = (err: Error) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        this.client.off("close", onClose);
+        if (messageId >= 0) {
+          this.cancelUnsentPublish(messageId);
+        }
+        reject(err);
+      };
+
+      const onClose = () => {
+        fail(new BrokerUnavailableError("MQTT broker connection closed before command was acknowledged"));
+      };
+
+      const timer = setTimeout(() => {
+        fail(new BrokerUnavailableError("Timed out publishing command to MQTT broker"));
+      }, timeoutMs);
+
+      this.client.once("close", onClose);
+
       this.client.publish(`aipap/v0/${deviceId}/command`, payload, { qos: 1, retain: false }, (err) => {
-        if (err) reject(err);
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        this.client.off("close", onClose);
+        if (err) reject(new BrokerUnavailableError(err.message));
         else resolve();
       });
+      messageId = this.client.getLastMessageId();
     });
   }
 
@@ -213,19 +267,24 @@ export class GatewayMqtt {
       const occurredAt = (parsed.occurred_at as string | null) ?? null;
       const eventType = parsed.type as string;
 
-      // §4.3: Store event durably BEFORE sending acknowledgement; acknowledge repeats too.
-      const inserted = this.db.insertEvent(
-        topicDeviceId,
-        seq,
-        occurredAt,
-        eventType,
-        JSON.stringify(parsed),
-        nowIso,
-      );
+      // §4.3 & §10: Store event and derived care event atomically BEFORE sending ack;
+      // acknowledge duplicate deliveries too.
+      const careEvent =
+        eventType === "feeder.dispensed" && occurredAt
+          ? this.buildCareEvent(topicDeviceId, seq, occurredAt, parsed, nowIso)
+          : null;
 
-      if (inserted && eventType === "feeder.dispensed" && occurredAt) {
-        this.maybeCreateCareEvent(topicDeviceId, seq, occurredAt, parsed, nowIso);
-      }
+      this.db.insertEventWithCareEvent(
+        {
+          deviceId: topicDeviceId,
+          seq,
+          occurredAt,
+          type: eventType,
+          payloadJson: JSON.stringify(parsed),
+          receivedAt: nowIso,
+        },
+        careEvent,
+      );
 
       const ack = {
         aipap_version: "0.2",
@@ -241,24 +300,31 @@ export class GatewayMqtt {
   }
 
   /**
-   * §10: Create and sign a `feeding` care event when exactly one pet is assigned to the device.
+   * §10: Build a signed `feeding` care event when exactly one pet is assigned to the device.
    */
-  private maybeCreateCareEvent(
+  private buildCareEvent(
     deviceId: string,
     seq: number,
     occurredAt: string,
     deviceEvent: Record<string, unknown>,
     nowIso: string,
-  ): void {
+  ): {
+    eventId: string;
+    deviceId: string;
+    petId: string;
+    occurredAt: string;
+    payloadJson: string;
+    createdAt: string;
+  } | null {
     const device = this.db.getDevice(deviceId);
-    if (!device) return;
+    if (!device) return null;
     let petIds: string[];
     try {
       petIds = JSON.parse(device.pet_ids_json) as string[];
     } catch {
-      return;
+      return null;
     }
-    if (petIds.length !== 1 || !petIds[0]) return;
+    if (petIds.length !== 1 || !petIds[0]) return null;
 
     const data = deviceEvent.data as Record<string, unknown>;
     const payload: Record<string, unknown> = {
@@ -286,16 +352,16 @@ export class GatewayMqtt {
 
     const signature = signCareEvent(unsignedEvent, this.signingKey);
     const fullEvent: Record<string, unknown> = { ...unsignedEvent, signature };
-    if (!this.schemas.careEvent(fullEvent)) return;
+    if (!this.schemas.careEvent(fullEvent)) return null;
 
-    this.db.insertCareEvent(
-      fullEvent.event_id as string,
+    return {
+      eventId: fullEvent.event_id as string,
       deviceId,
-      petIds[0],
+      petId: petIds[0],
       occurredAt,
-      JSON.stringify(fullEvent),
-      nowIso,
-    );
+      payloadJson: JSON.stringify(fullEvent),
+      createdAt: nowIso,
+    };
   }
 
   async close(): Promise<void> {

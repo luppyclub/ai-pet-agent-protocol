@@ -237,7 +237,25 @@ export function resolveScheduledUtcMs(
   if (stdValid) return candStd;
   if (dstValid) return candDst;
 
-  // Gap (spring-forward): find the transition instant where DST starts.
-  const startUtcMs = ruleDayUtcMidnightMs(year, tz.start) + tz.start.seconds * 1000 - tz.stdOffsetSec * 1000;
-  return startUtcMs;
+  // Gap (spring-forward): pick the transition that jumps from lower offset to higher offset.
+  // For standard DST (dst > std, e.g. CET-1CEST) that is `start`; for negative DST
+  // (std > dst, e.g. IST-1GMT0 in Dublin) that is `end`.
+  if (tz.dstOffsetSec > tz.stdOffsetSec) {
+    return ruleDayUtcMidnightMs(year, tz.start) + tz.start.seconds * 1000 - tz.stdOffsetSec * 1000;
+  }
+  return ruleDayUtcMidnightMs(year, tz.end) + tz.end.seconds * 1000 - tz.dstOffsetSec * 1000;
+}
+
+export function shiftCalendarDate(
+  year: number,
+  month: number,
+  day: number,
+  deltaDays: number,
+): { year: number; month: number; day: number; date: string } {
+  const d = new Date(Date.UTC(year, month - 1, day + deltaDays));
+  const y = d.getUTCFullYear();
+  const m = d.getUTCMonth() + 1;
+  const da = d.getUTCDate();
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return { year: y, month: m, day: da, date: `${y}-${pad(m)}-${pad(da)}` };
 }

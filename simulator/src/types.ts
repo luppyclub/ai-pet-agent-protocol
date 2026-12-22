@@ -148,6 +148,7 @@ export interface FeederPersistentData {
   event_queue: DeviceEvent[];
   limits: Limits | null;
   schedule: Schedule | null;
+  schedule_set_at_ms: number | null;
   food: FoodLevel;
   fault: Fault | null;
   command_cache: CachedCommand[];

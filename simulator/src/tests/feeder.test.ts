@@ -584,5 +584,151 @@ describe("Feeder offline schedule, DST, event queue, and crash recovery", () => 
     // Fall-back ambiguity: 2026-10-25 02:30 occurs twice -> picks first occurrence (00:30 UTC = 02:30 CEST).
     const fbMs = resolveScheduledUtcMs(tz, 2026, 10, 25, 2, 30);
     assert.equal(formatUtcTimestamp(fbMs), "2026-10-25T00:30:00Z");
+
+    // Negative DST (Dublin): IST-1GMT0,M10.5.0,M3.5.0/1 (gap is at `end`, in March, NOT `start` in October).
+    const dublin = parsePosixTz("IST-1GMT0,M10.5.0,M3.5.0/1");
+    assert.ok(dublin);
+    const dublinGapMs = resolveScheduledUtcMs(dublin, 2026, 3, 29, 1, 30);
+    assert.equal(formatUtcTimestamp(dublinGapMs), "2026-03-29T01:00:00Z");
+    const dublinGapLocal = utcToLocal(dublin, dublinGapMs);
+    assert.equal(dublinGapLocal.hour, 2);
+    assert.equal(dublinGapLocal.minute, 0);
+    const dublinFbMs = resolveScheduledUtcMs(dublin, 2026, 10, 25, 1, 30);
+    assert.equal(formatUtcTimestamp(dublinFbMs), "2026-10-25T00:30:00Z");
+  });
+
+  it("handles midnight catch-up, missed meal across midnight, and multi-day outage (§8.4)", () => {
+    // Case A: entry at 23:55, power back at 00:05 -> runs within 15m catch-up window.
+    const ctxA = setupFeeder();
+    ctxA.setClock(Date.parse("2026-12-22T20:00:00Z"));
+    ctxA.feeder.handleCommand(
+      makeCmd(
+        {
+          command_id: "cmd_mid_ok01",
+          type: "feeder.set_schedule",
+          params: {
+            timezone: "UTC0",
+            entries: [{ entry_id: "late", time: "23:55", amount_g: 10 }],
+          },
+        },
+        Date.parse("2026-12-22T20:00:00Z"),
+      ),
+    );
+    ctxA.ackHead();
+    ctxA.setClock(Date.parse("2026-12-23T00:05:00Z"));
+    ctxA.feeder.tickSchedule();
+    assert.equal(ctxA.feeder.getOldestPendingEvent()?.type, "feeder.dispensed");
+    assert.equal(ctxA.feeder.getOldestPendingEvent()?.data.entry_id, "late");
+
+    // Case B: entry at 08:00, device off from Day 1 07:00 until Day 2 07:00 -> yesterday missed reported once.
+    const ctxB = setupFeeder();
+    ctxB.setClock(Date.parse("2026-12-22T06:00:00Z"));
+    ctxB.feeder.handleCommand(
+      makeCmd(
+        {
+          command_id: "cmd_miss_day1",
+          type: "feeder.set_schedule",
+          params: {
+            timezone: "UTC0",
+            entries: [{ entry_id: "morning", time: "08:00", amount_g: 10 }],
+          },
+        },
+        Date.parse("2026-12-22T06:00:00Z"),
+      ),
+    );
+    ctxB.ackHead();
+    ctxB.setClock(Date.parse("2026-12-23T07:00:00Z"));
+    ctxB.feeder.tickSchedule();
+    assert.equal(ctxB.feeder.getPendingEventsCount(), 1);
+    assert.equal(ctxB.feeder.getOldestPendingEvent()?.type, "feeder.skipped");
+    assert.equal(ctxB.feeder.getOldestPendingEvent()?.data.reason, "missed");
+    ctxB.ackHead();
+    ctxB.feeder.tickSchedule();
+    assert.equal(ctxB.feeder.getPendingEventsCount(), 0);
+
+    // Case C: multi-day outage (Day 1 07:00 -> Day 5 09:00) -> emits AT MOST ONE skipped event.
+    ctxB.setClock(Date.parse("2026-12-27T09:00:00Z"));
+    ctxB.feeder.tickSchedule();
+    assert.equal(ctxB.feeder.getPendingEventsCount(), 1);
+    assert.equal(ctxB.feeder.getOldestPendingEvent()?.type, "feeder.skipped");
+    assert.equal(ctxB.feeder.getOldestPendingEvent()?.data.reason, "missed");
+    ctxB.ackHead();
+    ctxB.feeder.tickSchedule();
+    assert.equal(ctxB.feeder.getPendingEventsCount(), 0);
+  });
+
+  it("persists in_flight clear, event, and reply atomically on single save (§4.4, §8.5)", () => {
+    const inner = new MemoryFeederStore();
+    let saveCount = 0;
+    let failOnSave = -1;
+    const flakyStore = {
+      load: () => inner.load(),
+      save: (data: ReturnType<MemoryFeederStore["load"]>) => {
+        saveCount += 1;
+        if (saveCount === failOnSave) {
+          throw new Error("Simulated power loss during save");
+        }
+        inner.save(data);
+      },
+    };
+
+    const ctx = setupFeeder({ store: flakyStore as unknown as MemoryFeederStore, dispenseDurationMs: 0 });
+    // Next saves during handleCommand: (1) startDispense saves in_flight + dispense_record,
+    // (2) finish() saves in_flight=null + event + command_cache ONCE. Fail on save #2!
+    failOnSave = saveCount + 2;
+    assert.throws(
+      () => ctx.feeder.handleCommand(makeCmd({ command_id: "cmd_atomic_001", params: { amount_g: 15 } })),
+      /Simulated power loss/,
+    );
+
+    // Reloading underlying store MUST still have in_flight with command_id (never cleared without command_cache).
+    const snapshot = inner.load();
+    assert.ok(snapshot.in_flight);
+    assert.equal(snapshot.in_flight?.command_id, "cmd_atomic_001");
+
+    // Restart recovers cleanly and replay returns failed/interrupted without feeding again.
+    failOnSave = -1;
+    const recovered = new Feeder({
+      deviceId: DEVICE_ID,
+      store: inner,
+      now: () => BASE_TIME + 5_000,
+    });
+    const replay = recovered.handleCommand(
+      makeCmd({ command_id: "cmd_atomic_001", params: { amount_g: 15 } }, BASE_TIME + 5_000),
+    ) as CommandReply;
+    assert.equal(replay.status, "failed");
+    assert.equal(replay.reason, "interrupted");
+    assert.equal(replay.dispensed_g, null);
+  });
+
+  it("evicts multiple expired entries when command cache temporarily exceeds capacity", () => {
+    const store = new MemoryFeederStore();
+    const ctx = setupFeeder({ store, commandCacheCapacity: 32 });
+    const data = store.load();
+    // Seed 33 expired entries (simulating a reply written while cache was full during an async feed).
+    for (let i = 0; i < 33; i += 1) {
+      data.command_cache.push({
+        command_id: `cmd_old_${String(i).padStart(4, "0")}`,
+        expires_at_ms: BASE_TIME - 1000,
+        reply: {
+          aipap_version: "0.2",
+          device_id: DEVICE_ID,
+          command_id: `cmd_old_${String(i).padStart(4, "0")}`,
+          at: formatUtcTimestamp(BASE_TIME - 2000),
+          status: "done",
+        },
+      });
+    }
+    store.save(data);
+
+    const feeder2 = new Feeder({
+      deviceId: DEVICE_ID,
+      store,
+      now: () => BASE_TIME,
+      commandCacheCapacity: 32,
+      dispenseDurationMs: 0,
+    });
+    const res = feeder2.handleCommand(makeCmd({ command_id: "cmd_after_33", params: { amount_g: 10 } }));
+    assert.equal(res, "async");
   });
 });

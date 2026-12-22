@@ -1,14 +1,25 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { Authenticator, canAccessDevice, hasAction, type Principal } from "./auth.js";
-import { randomId, randomSecret, sha256Hex, type SigningKeyPair } from "./crypto.js";
+import { canonicalizeJson, randomId, randomSecret, sha256Hex, type SigningKeyPair } from "./crypto.js";
 import type { DeviceRow, GatewayDatabase, GrantRow } from "./db.js";
-import { formatUtcTimestamp, type GatewayMqtt } from "./mqtt.js";
+import { BrokerUnavailableError, formatUtcTimestamp, type GatewayMqtt } from "./mqtt.js";
 import type { DeviceSchemaValidators } from "./schemas.js";
 
 const MAX_HTTP_BODY_BYTES = 16_384;
 const MESSAGE_ID_RE = /^[A-Za-z0-9_-]{8,64}$/;
+const UTC_TIMESTAMP_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})Z$/;
 const DEFAULT_COMMAND_TTL_S = 60;
 const MAX_COMMAND_TTL_S = 600;
+
+function parseStrictUtcTimestamp(value: unknown): number | null {
+  if (typeof value !== "string") return null;
+  if (!UTC_TIMESTAMP_RE.test(value)) return null;
+  const ms = Date.parse(value);
+  if (Number.isNaN(ms)) return null;
+  // Reject overflowed calendar dates such as 2026-02-30T00:00:00Z.
+  if (formatUtcTimestamp(ms) !== value) return null;
+  return ms;
+}
 
 export interface GatewayServerOptions {
   db: GatewayDatabase;
@@ -257,7 +268,8 @@ export function createGatewayServer(options: GatewayServerOptions): Server {
         }
         const sinceSeq = Number(url.searchParams.get("since_seq") ?? "0") || 0;
         const limit = Number(url.searchParams.get("limit") ?? "100") || 100;
-        const rows = db.listEvents(deviceId, sinceSeq, limit);
+        // §9: Omit tracker.zone events for helpers (location data).
+        const rows = db.listEvents(deviceId, sinceSeq, limit, principal.role !== "owner");
         sendJson(res, 200, {
           events: rows.map((r) => JSON.parse(r.payload_json)),
         });
@@ -341,10 +353,67 @@ export function createGatewayServer(options: GatewayServerOptions): Server {
           }
         }
 
+        const grantId = principal.role === "helper" ? principal.grant_id : null;
         const actor =
           principal.role === "owner"
             ? { type: "owner", id: principal.id }
             : { type: "helper", id: principal.id, grant_id: principal.grant_id };
+
+        // Check if this command_id was already recorded before issuing a new expiry or publishing.
+        const existing = db.getCommand(commandId);
+        if (existing) {
+          const existingPayload = JSON.parse(existing.payload_json) as Record<string, unknown>;
+          const sameParams =
+            body.params !== undefined &&
+            typeof body.params === "object" &&
+            body.params !== null &&
+            canonicalizeJson(existingPayload.params) === canonicalizeJson(body.params);
+          if (
+            existing.device_id !== deviceId ||
+            existing.actor_type !== principal.role ||
+            existing.actor_id !== principal.id ||
+            existing.grant_id !== grantId ||
+            existing.type !== cmdType ||
+            !sameParams
+          ) {
+            sendError(
+              res,
+              409,
+              "conflict",
+              "command_id already used with a different device, actor, type, or params",
+            );
+            return;
+          }
+
+          const existingReply = existing.reply_json ? JSON.parse(existing.reply_json) : null;
+          if (existingReply !== null || nowMs >= Date.parse(existing.expires_at)) {
+            // Do not republish an answered or expired command (avoids late replay after device eviction).
+            sendJson(res, 200, {
+              command_id: existing.command_id,
+              device_id: existing.device_id,
+              type: existing.type,
+              issued_at: existing.issued_at,
+              expires_at: existing.expires_at,
+              command: existingPayload,
+              reply: existingReply,
+              replayed: true,
+            });
+            return;
+          }
+
+          // §4.5: Before expiry with no reply, republish the stored payload unchanged.
+          await mqtt.publishCommand(existingPayload);
+          sendJson(res, 202, {
+            command_id: existing.command_id,
+            device_id: existing.device_id,
+            type: existing.type,
+            issued_at: existing.issued_at,
+            expires_at: existing.expires_at,
+            command: existingPayload,
+            replayed: true,
+          });
+          return;
+        }
 
         const command: Record<string, unknown> = {
           aipap_version: "0.2",
@@ -362,13 +431,19 @@ export function createGatewayServer(options: GatewayServerOptions): Server {
           return;
         }
 
+        // §6: Refuse immediately when broker is down so nothing is stored or queued past revocation.
+        if (!mqtt.isConnected) {
+          sendError(res, 503, "broker_unavailable", "MQTT broker is unavailable");
+          return;
+        }
+
         db.upsertCommand({
           command_id: commandId,
           device_id: deviceId,
           type: cmdType,
           actor_type: principal.role,
           actor_id: principal.id,
-          grant_id: principal.role === "helper" ? principal.grant_id : null,
+          grant_id: grantId,
           payload_json: JSON.stringify(command),
           issued_at: command.issued_at as string,
           expires_at: command.expires_at as string,
@@ -399,6 +474,14 @@ export function createGatewayServer(options: GatewayServerOptions): Server {
         const row = db.getCommand(commandId!);
         if (!row || row.device_id !== deviceId) {
           sendError(res, 404, "not_found", "Command not found");
+          return;
+        }
+        if (
+          principal.role === "helper" &&
+          !hasAction(principal, "read") &&
+          row.grant_id !== principal.grant_id
+        ) {
+          sendError(res, 403, "forbidden", "Read action required to view other commands");
           return;
         }
         sendJson(res, 200, {
@@ -448,15 +531,17 @@ export function createGatewayServer(options: GatewayServerOptions): Server {
           sendError(res, 400, "invalid", "actions must contain 'read' and/or 'feed'");
           return;
         }
-        if (typeof notBefore !== "string" || Number.isNaN(Date.parse(notBefore))) {
-          sendError(res, 400, "invalid", "not_before must be a valid UTC timestamp");
+        const notBeforeMs = parseStrictUtcTimestamp(notBefore);
+        const expiresAtMs = parseStrictUtcTimestamp(expiresAt);
+        if (notBeforeMs === null) {
+          sendError(res, 400, "invalid", "not_before must be a UTC timestamp in YYYY-MM-DDTHH:MM:SSZ form");
           return;
         }
-        if (typeof expiresAt !== "string" || Number.isNaN(Date.parse(expiresAt))) {
-          sendError(res, 400, "invalid", "expires_at is required and must be a valid UTC timestamp");
+        if (expiresAtMs === null) {
+          sendError(res, 400, "invalid", "expires_at is required in UTC YYYY-MM-DDTHH:MM:SSZ form");
           return;
         }
-        if (Date.parse(expiresAt) <= Date.parse(notBefore)) {
+        if (expiresAtMs <= notBeforeMs) {
           sendError(res, 400, "invalid", "expires_at must be after not_before");
           return;
         }
@@ -478,8 +563,8 @@ export function createGatewayServer(options: GatewayServerOptions): Server {
           token_hash: tokenHash,
           device_ids: [...new Set(deviceIds)],
           actions: [...new Set(actions)],
-          not_before: notBefore,
-          expires_at: expiresAt,
+          not_before: notBefore as string,
+          expires_at: expiresAt as string,
           created_at: createdAt,
         });
 
@@ -489,8 +574,8 @@ export function createGatewayServer(options: GatewayServerOptions): Server {
           helper_id: helperId,
           device_ids: [...new Set(deviceIds)],
           actions: [...new Set(actions)],
-          not_before: notBefore,
-          expires_at: expiresAt,
+          not_before: notBefore as string,
+          expires_at: expiresAt as string,
           created_at: createdAt,
         });
         return;
@@ -534,6 +619,10 @@ export function createGatewayServer(options: GatewayServerOptions): Server {
 
       sendError(res, 404, "not_found", "Route not found");
     } catch (error) {
+      if (error instanceof BrokerUnavailableError) {
+        sendError(res, 503, "broker_unavailable", error.message);
+        return;
+      }
       const message = error instanceof Error ? error.message : String(error);
       if (message === "BODY_TOO_LARGE") {
         sendError(res, 413, "payload_too_large", "Request body too large");

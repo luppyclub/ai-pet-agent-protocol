@@ -538,6 +538,308 @@ describe("Cloud gateway + TLS MQTT broker + simulator integration", () => {
       assert.equal(dupInsert, false);
       await mqtt2.close();
 
+      // 8b. Regression tests for PR #3 review items (1, 2, 3, 6, 8, 9, 10).
+      // Item 1: Late retry after expiry returns stored command without publishing; conflicts give 409.
+      const lateRetry = await httpJson(baseUrl, "POST", `/v1/devices/${dev1Id}/commands`, ownerToken, {
+        command_id: "cmd_replay_feed_1",
+        type: "feeder.feed",
+        params: { amount_g: 20 },
+      });
+      assert.equal(lateRetry.status, 200);
+      assert.equal(lateRetry.data.replayed, true);
+      assert.equal((lateRetry.data.reply as { status?: string } | null)?.status, "done");
+
+      assert.equal(
+        (
+          await httpJson(baseUrl, "POST", `/v1/devices/${dev1Id}/commands`, ownerToken, {
+            command_id: "cmd_replay_feed_1",
+            type: "feeder.feed",
+            params: { amount_g: 25 },
+          })
+        ).status,
+        409,
+      );
+      assert.equal(
+        (
+          await httpJson(baseUrl, "POST", `/v1/devices/${dev2Id}/commands`, ownerToken, {
+            command_id: "cmd_replay_feed_1",
+            type: "feeder.feed",
+            params: { amount_g: 20 },
+          })
+        ).status,
+        409,
+      );
+
+      // Item 8: feed-only helper can read own command (200) but not owner's (403).
+      const feedOnlyGrant = await httpJson(baseUrl, "POST", "/v1/grants", ownerToken, {
+        helper_id: "usr_feedonly_1",
+        device_ids: [dev1Id],
+        actions: ["feed"],
+        expires_at: formatUtcTimestamp(serverTimeMs + 3600_000),
+      });
+      assert.equal(feedOnlyGrant.status, 201);
+      const feedOnlyToken = feedOnlyGrant.data.token as string;
+      const feedOnlyGrantId = feedOnlyGrant.data.grant_id as string;
+      // Same command_id as owner's command -> 409 (different actor).
+      assert.equal(
+        (
+          await httpJson(baseUrl, "POST", `/v1/devices/${dev1Id}/commands`, feedOnlyToken, {
+            command_id: "cmd_replay_feed_1",
+            type: "feeder.feed",
+            params: { amount_g: 20 },
+          })
+        ).status,
+        409,
+      );
+      // Owner's command status -> 403 for feed-only helper.
+      assert.equal(
+        (await httpJson(baseUrl, "GET", `/v1/devices/${dev1Id}/commands/cmd_replay_feed_1`, feedOnlyToken)).status,
+        403,
+      );
+      // Own command status -> 200 (after connecting mqtt3 below, or verify on offline 503 first!).
+
+      // Item 10: Strict UTC timestamp validation for grants.
+      for (const badTs of ["2027-01-01 00:00:00", "2027-01-01T00:00:00+02:00", "2026-02-30T00:00:00Z"]) {
+        assert.equal(
+          (
+            await httpJson(baseUrl, "POST", "/v1/grants", ownerToken, {
+              helper_id: "usr_bad_ts_01",
+              device_ids: [dev1Id],
+              actions: ["read"],
+              expires_at: badTs,
+            })
+          ).status,
+          400,
+        );
+      }
+
+      // Item 2: Broker down -> helper feed gets 503, stores nothing -> revoke -> broker up -> nothing published.
+      const offlineCmdRes = await httpJson(baseUrl, "POST", `/v1/devices/${dev1Id}/commands`, feedOnlyToken, {
+        command_id: "cmd_while_down_1",
+        type: "feeder.feed",
+        params: { amount_g: 5 },
+      });
+      assert.equal(offlineCmdRes.status, 503);
+      assert.equal(db.getCommand("cmd_while_down_1"), undefined);
+      await httpJson(baseUrl, "DELETE", `/v1/grants/${feedOnlyGrantId}`, ownerToken);
+
+      // Reconnect gateway as mqtt3 and start httpServer3 to test items 3, 6, 8 (own cmd), and 9.
+      const mqtt3 = new GatewayMqtt({
+        brokerUrl,
+        username: gatewayUser,
+        password: gatewayPass,
+        caCert: certs.caCert,
+        db,
+        schemas,
+        signingKey,
+        brokerAdmin,
+        useMosquittoDynsec: false,
+      });
+      await mqtt3.waitUntilReady();
+
+      const httpServer3 = createGatewayServer({
+        db,
+        mqtt: mqtt3,
+        auth,
+        schemas,
+        signingKey,
+        publicBrokerUrl: brokerUrl,
+        caCertPem: certs.caCert.toString("utf8"),
+        now: () => serverTimeMs,
+      });
+      await new Promise<void>((resolve) => httpServer3.listen(0, "127.0.0.1", () => resolve()));
+      const baseUrl3 = `http://127.0.0.1:${(httpServer3.address() as AddressInfo).port}`;
+
+      try {
+        // Confirm nothing was published for cmd_while_down_1 after broker came back.
+        await new Promise((r) => setTimeout(r, 150));
+        const evAfterUp = await httpJson(baseUrl3, "GET", `/v1/devices/${dev1Id}/events`, ownerToken);
+        assert.equal(
+          (evAfterUp.data.events as Array<{ data?: { command_id?: string } }>).some(
+            (e) => e.data?.command_id === "cmd_while_down_1",
+          ),
+          false,
+        );
+
+        // Item 8: feed-only helper CAN read own command status (200).
+        const fo2 = await httpJson(baseUrl3, "POST", "/v1/grants", ownerToken, {
+          helper_id: "usr_feedonly_2",
+          device_ids: [dev1Id],
+          actions: ["feed"],
+          expires_at: formatUtcTimestamp(serverTimeMs + 3600_000),
+        });
+        const fo2Token = fo2.data.token as string;
+        const fo2Cmd = await httpJson(baseUrl3, "POST", `/v1/devices/${dev1Id}/commands`, fo2Token, {
+          command_id: "cmd_fo2_own_001",
+          type: "feeder.feed",
+          params: { amount_g: 5 },
+        });
+        assert.equal(fo2Cmd.status, 202);
+        assert.equal(
+          (await httpJson(baseUrl3, "GET", `/v1/devices/${dev1Id}/commands/cmd_fo2_own_001`, fo2Token)).status,
+          200,
+        );
+        await waitFor(async () => {
+          const st = await httpJson(baseUrl3, "GET", `/v1/devices/${dev1Id}/commands/cmd_fo2_own_001`, fo2Token);
+          return Boolean(st.data.reply);
+        });
+
+        // Item 3: Receiver accepts extra fields, aipap_version 0.3, and unknown event type without blocking queue.
+        assert.equal(
+          schemas.description({
+            aipap_version: "0.3",
+            device_id: dev1Id,
+            firmware: { name: "sim", version: "1.0.0", extra: true },
+            capabilities: { feeder: { step_g: 5, ceiling: { portion_max_g: 60, daily_max_g: 200 }, schedule_max_entries: 8, sensing: "motor", hopper_g: 1500 } },
+            new_field: "ignored",
+          }),
+          true,
+        );
+        assert.equal(
+          schemas.state({
+            aipap_version: "0.3",
+            device_id: dev1Id,
+            at: formatUtcTimestamp(serverTimeMs),
+            clock: "ok",
+            events_pending: 0,
+            events_dropped: 0,
+            extra: 123,
+          }),
+          true,
+        );
+        assert.equal(
+          schemas.reply({
+            aipap_version: "0.3",
+            device_id: dev1Id,
+            command_id: "cmd_future_0001",
+            at: formatUtcTimestamp(serverTimeMs),
+            status: "done",
+            extra: "ok",
+          }),
+          true,
+        );
+        // Commands stay strictly 0.2 with no unknown fields.
+        assert.equal(
+          schemas.command({
+            aipap_version: "0.3",
+            device_id: dev1Id,
+            command_id: "cmd_future_0002",
+            type: "feeder.feed",
+            actor: { type: "owner", id: "usr_owner_01" },
+            issued_at: formatUtcTimestamp(serverTimeMs),
+            expires_at: formatUtcTimestamp(serverTimeMs + 60_000),
+            params: { amount_g: 10 },
+          }),
+          false,
+        );
+
+        // Publish a 0.3 event with extra fields + unknown type and verify gateway stores & acks it,
+        // then the next event still arrives!
+        const ackedSeqs: number[] = [];
+        const testDeviceMqtt = await import("mqtt").then((m) =>
+          m.default.connect(brokerUrl, {
+            protocolVersion: 4,
+            clientId: dev1Id,
+            username: dev1Id,
+            password: dev1Pw,
+            ca: certs.caCert,
+            rejectUnauthorized: true,
+            clean: true,
+          }),
+        );
+        await sim1?.close(false);
+        sim1 = undefined;
+        await new Promise<void>((res, rej) => {
+          testDeviceMqtt.once("connect", () => {
+            testDeviceMqtt.subscribe(`aipap/v0/${dev1Id}/event/ack`, { qos: 1 }, (err) => (err ? rej(err) : res()));
+          });
+        });
+        testDeviceMqtt.on("message", (_t, buf) => {
+          const ack = JSON.parse(buf.toString("utf8")) as { seq: number };
+          ackedSeqs.push(ack.seq);
+        });
+
+        testDeviceMqtt.publish(
+          `aipap/v0/${dev1Id}/event`,
+          JSON.stringify({
+            aipap_version: "0.3",
+            device_id: dev1Id,
+            seq: 901,
+            occurred_at: formatUtcTimestamp(serverTimeMs),
+            type: "feeder.filter_replaced",
+            data: { filter_id: "flt_01" },
+            extra_top_field: true,
+          }),
+          { qos: 1 },
+        );
+        testDeviceMqtt.publish(
+          `aipap/v0/${dev1Id}/event`,
+          JSON.stringify({
+            aipap_version: "0.2",
+            device_id: dev1Id,
+            seq: 902,
+            occurred_at: formatUtcTimestamp(serverTimeMs),
+            type: "tracker.zone",
+            data: { zone_id: "home", transition: "enter" },
+          }),
+          { qos: 1 },
+        );
+        await waitFor(() => ackedSeqs.includes(901) && ackedSeqs.includes(902), 5000);
+        await new Promise<void>((res) => testDeviceMqtt.end(false, {}, () => res()));
+
+        // Item 9: Owner sees tracker.zone; helper with read access does NOT.
+        const ownerEvs = await httpJson(baseUrl3, "GET", `/v1/devices/${dev1Id}/events?since_seq=900`, ownerToken);
+        assert.equal((ownerEvs.data.events as Array<{ seq: number }>).length, 2);
+        const readerGrant = await httpJson(baseUrl3, "POST", "/v1/grants", ownerToken, {
+          helper_id: "usr_reader_001",
+          device_ids: [dev1Id],
+          actions: ["read"],
+          expires_at: formatUtcTimestamp(serverTimeMs + 3600_000),
+        });
+        const readerEvs = await httpJson(
+          baseUrl3,
+          "GET",
+          `/v1/devices/${dev1Id}/events?since_seq=900`,
+          readerGrant.data.token as string,
+        );
+        assert.deepEqual(
+          (readerEvs.data.events as Array<{ seq: number; type: string }>).map((e) => e.type),
+          ["feeder.filter_replaced"],
+        );
+
+        // Item 6: Atomic transaction between events and care_events.
+        assert.throws(() => {
+          const fakeDb = new GatewayDatabase(path.join(dir, "tx-test.sqlite"));
+          fakeDb.createDevice(dev1Id, "TxTest", formatUtcTimestamp(serverTimeMs));
+          // Use a corrupt/missing FK pet failure simulation via invalid NOT NULL?
+          // Use empty device_id violation in care_events FK to force rollback of events too!
+          fakeDb.insertEventWithCareEvent(
+            {
+              deviceId: dev1Id,
+              seq: 1,
+              occurredAt: formatUtcTimestamp(serverTimeMs),
+              type: "feeder.dispensed",
+              payloadJson: "{}",
+              receivedAt: formatUtcTimestamp(serverTimeMs),
+            },
+            {
+              eventId: `dev:${dev1Id}:1`,
+              deviceId: "dev_missing_fk_01", // violates FOREIGN KEY(device_id)
+              petId: "pet_1",
+              occurredAt: formatUtcTimestamp(serverTimeMs),
+              payloadJson: "{}",
+              createdAt: formatUtcTimestamp(serverTimeMs),
+            },
+          );
+        });
+        const txCheck = new GatewayDatabase(path.join(dir, "tx-test.sqlite"));
+        assert.equal(txCheck.listEvents(dev1Id).length, 0, "event insert must roll back if care_event insert fails");
+        txCheck.close();
+      } finally {
+        httpServer3.close();
+        await mqtt3.close();
+      }
+
       // 9. Static check: cloud/compose.yaml exposes no ports by default and has no default passwords.
       const composeText = readFileSync(path.join(REPO_ROOT, "cloud", "compose.yaml"), "utf8");
       const composeLines = composeText

@@ -201,9 +201,67 @@ export class GatewayDatabase {
   }
 
   /**
-   * Durably stores a device event once by (device_id, seq) (§4.3).
-   * Returns true if newly inserted, false if duplicate.
+   * Durably stores a device event once by (device_id, seq) (§4.3) and, when provided,
+   * the derived care event (§10) inside a single SQLite transaction.
+   * Returns true if the event was newly inserted, false if duplicate.
    */
+  insertEventWithCareEvent(
+    event: {
+      deviceId: string;
+      seq: number;
+      occurredAt: string | null;
+      type: string;
+      payloadJson: string;
+      receivedAt: string;
+    },
+    careEvent: {
+      eventId: string;
+      deviceId: string;
+      petId: string;
+      occurredAt: string;
+      payloadJson: string;
+      createdAt: string;
+    } | null,
+  ): boolean {
+    this.db.exec("BEGIN IMMEDIATE;");
+    try {
+      const res = this.db
+        .prepare(
+          `INSERT OR IGNORE INTO events (device_id, seq, occurred_at, type, payload_json, received_at)
+           VALUES (?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          event.deviceId,
+          event.seq,
+          event.occurredAt,
+          event.type,
+          event.payloadJson,
+          event.receivedAt,
+        );
+      const inserted = Number(res.changes) > 0;
+      if (inserted && careEvent) {
+        this.db
+          .prepare(
+            `INSERT OR IGNORE INTO care_events (event_id, device_id, pet_id, occurred_at, payload_json, created_at)
+             VALUES (?, ?, ?, ?, ?, ?)`,
+          )
+          .run(
+            careEvent.eventId,
+            careEvent.deviceId,
+            careEvent.petId,
+            careEvent.occurredAt,
+            careEvent.payloadJson,
+            careEvent.createdAt,
+          );
+      }
+      this.db.exec("COMMIT;");
+      return inserted;
+    } catch (error) {
+      this.db.exec("ROLLBACK;");
+      throw error;
+    }
+  }
+
   insertEvent(
     deviceId: string,
     seq: number,
@@ -212,17 +270,21 @@ export class GatewayDatabase {
     payloadJson: string,
     receivedAt: string,
   ): boolean {
-    const res = this.db
-      .prepare(
-        `INSERT OR IGNORE INTO events (device_id, seq, occurred_at, type, payload_json, received_at)
-         VALUES (?, ?, ?, ?, ?, ?)`,
-      )
-      .run(deviceId, seq, occurredAt, type, payloadJson, receivedAt);
-    return Number(res.changes) > 0;
+    return this.insertEventWithCareEvent(
+      { deviceId, seq, occurredAt, type, payloadJson, receivedAt },
+      null,
+    );
   }
 
-  listEvents(deviceId: string, sinceSeq = 0, limit = 100): EventRow[] {
+  listEvents(deviceId: string, sinceSeq = 0, limit = 100, excludeLocation = false): EventRow[] {
     const clamped = Math.max(1, Math.min(limit, 500));
+    if (excludeLocation) {
+      return this.db
+        .prepare(
+          `SELECT * FROM events WHERE device_id = ? AND seq > ? AND type != 'tracker.zone' ORDER BY seq ASC LIMIT ?`,
+        )
+        .all(deviceId, sinceSeq, clamped) as unknown as EventRow[];
+    }
     return this.db
       .prepare(
         `SELECT * FROM events WHERE device_id = ? AND seq > ? ORDER BY seq ASC LIMIT ?`,

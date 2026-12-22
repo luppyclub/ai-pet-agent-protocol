@@ -1,4 +1,4 @@
-import { parsePosixTz, resolveScheduledUtcMs, utcToLocal } from "./posix-tz.js";
+import { parsePosixTz, resolveScheduledUtcMs, shiftCalendarDate, utcToLocal } from "./posix-tz.js";
 import type { FeederStore } from "./storage.js";
 import type {
   ActorType,
@@ -541,10 +541,11 @@ export class Feeder {
     }
 
     this.data.limits = { portion_max_g: portionMaxG, daily_max_g: dailyMaxG };
-    this.enqueueEvent("config.changed", { changed: "limits", command_id: commandId }, nowMs);
+    const queued = this.enqueueEventDeferred("config.changed", { changed: "limits", command_id: commandId }, nowMs);
     const reply = this.buildReply(commandId, nowMs, "done");
     this.data.command_cache.push({ command_id: commandId, expires_at_ms: expiresAtMs, reply });
     this.persist();
+    if (queued.shouldSend) this.callbacks.onEventToSend?.(queued.event);
     this.emitState();
     this.callbacks.onReply?.(reply);
     return reply;
@@ -595,6 +596,7 @@ export class Feeder {
     }
 
     this.data.schedule = schedule;
+    this.data.schedule_set_at_ms = nowMs;
     // §8.4: Times that passed before the schedule was stored are ignored.
     const tz = parsePosixTz(schedule.timezone)!;
     const local = utcToLocal(tz, nowMs);
@@ -608,10 +610,11 @@ export class Feeder {
       }
     }
 
-    this.enqueueEvent("config.changed", { changed: "schedule", command_id: commandId }, nowMs);
+    const queued = this.enqueueEventDeferred("config.changed", { changed: "schedule", command_id: commandId }, nowMs);
     const reply = this.buildReply(commandId, nowMs, "done");
     this.data.command_cache.push({ command_id: commandId, expires_at_ms: expiresAtMs, reply });
     this.persist();
+    if (queued.shouldSend) this.callbacks.onEventToSend?.(queued.event);
     this.emitState();
     this.callbacks.onReply?.(reply);
     return reply;
@@ -705,29 +708,45 @@ export class Feeder {
     if (!tz) return;
 
     const local = utcToLocal(tz, nowMs);
+    const yesterday = shiftCalendarDate(local.year, local.month, local.day, -1);
+    const setAtMs = this.data.schedule_set_at_ms ?? -Infinity;
     const step = this.capability.step_g;
 
     for (const entry of this.data.schedule.entries) {
-      if (this.data.entry_last_date[entry.entry_id] === local.date) {
-        continue; // already ran/failed/skipped for this local date
-      }
+      const lastDate = this.data.entry_last_date[entry.entry_id] ?? "";
       const [h, m] = entry.time.split(":").map(Number);
-      const scheduledMs = resolveScheduledUtcMs(tz, local.year, local.month, local.day, h!, m!);
-      const deltaMs = nowMs - scheduledMs;
 
-      if (deltaMs < 0) continue; // not due yet
+      // §8.4: Check both yesterday's and today's occurrence so meals crossing midnight
+      // or missed during a multi-day outage are never silently dropped.
+      const candidates = [
+        {
+          date: yesterday.date,
+          scheduledMs: resolveScheduledUtcMs(tz, yesterday.year, yesterday.month, yesterday.day, h!, m!),
+        },
+        {
+          date: local.date,
+          scheduledMs: resolveScheduledUtcMs(tz, local.year, local.month, local.day, h!, m!),
+        },
+      ].filter((c) => c.scheduledMs <= nowMs && c.scheduledMs >= setAtMs && c.date > lastDate);
+
+      if (candidates.length === 0) continue;
+
+      // Take the latest due occurrence so an outage emits at most one skipped event per entry.
+      const occ = candidates[candidates.length - 1]!;
+      const deltaMs = nowMs - occ.scheduledMs;
 
       // Determine if entry can run right now.
       const checkReason = this.checkScheduleEntryEligibility(entry, nowMs, step);
 
       if (deltaMs > SCHEDULE_CATCHUP_MS) {
-        // Past 15-minute catch-up window: never catch up; emit feeder.skipped once per date.
-        this.data.entry_last_date[entry.entry_id] = local.date;
-        if (this.data.entry_skipped_date[entry.entry_id] !== local.date) {
-          this.data.entry_skipped_date[entry.entry_id] = local.date;
+        // Past 15-minute catch-up window: never catch up; emit feeder.skipped once per outage/date.
+        this.data.entry_last_date[entry.entry_id] = occ.date;
+        if (this.data.entry_skipped_date[entry.entry_id] !== occ.date) {
+          this.data.entry_skipped_date[entry.entry_id] = occ.date;
           const reason: SkippedReason = checkReason === "busy" ? "busy" : "missed";
-          this.enqueueEvent("feeder.skipped", { entry_id: entry.entry_id, reason }, nowMs);
+          const queued = this.enqueueEventDeferred("feeder.skipped", { entry_id: entry.entry_id, reason }, nowMs);
           this.persist();
+          if (queued.shouldSend) this.callbacks.onEventToSend?.(queued.event);
           this.emitState();
         }
         continue;
@@ -740,31 +759,37 @@ export class Feeder {
 
       if (checkReason !== null) {
         // Blocked by limit, fault, or limits_unset: skip and report, do NOT reduce or retry.
-        this.data.entry_last_date[entry.entry_id] = local.date;
-        this.data.entry_skipped_date[entry.entry_id] = local.date;
-        this.enqueueEvent("feeder.skipped", { entry_id: entry.entry_id, reason: checkReason }, nowMs);
+        this.data.entry_last_date[entry.entry_id] = occ.date;
+        this.data.entry_skipped_date[entry.entry_id] = occ.date;
+        const queued = this.enqueueEventDeferred(
+          "feeder.skipped",
+          { entry_id: entry.entry_id, reason: checkReason },
+          nowMs,
+        );
         this.persist();
+        if (queued.shouldSend) this.callbacks.onEventToSend?.(queued.event);
         this.emitState();
         continue;
       }
 
       // Eligible and within catch-up window: start dispense!
       if (!this.ensureDispenseRecordSpace(nowMs)) {
-        this.data.entry_last_date[entry.entry_id] = local.date;
-        this.data.entry_skipped_date[entry.entry_id] = local.date;
-        this.enqueueEvent("feeder.skipped", { entry_id: entry.entry_id, reason: "busy" }, nowMs);
+        this.data.entry_last_date[entry.entry_id] = occ.date;
+        this.data.entry_skipped_date[entry.entry_id] = occ.date;
+        const queued = this.enqueueEventDeferred("feeder.skipped", { entry_id: entry.entry_id, reason: "busy" }, nowMs);
         this.persist();
+        if (queued.shouldSend) this.callbacks.onEventToSend?.(queued.event);
         this.emitState();
         continue;
       }
 
       const rounded = entry.amount_g - (entry.amount_g % step);
-      this.data.entry_last_date[entry.entry_id] = local.date;
+      this.data.entry_last_date[entry.entry_id] = occ.date;
       this.startDispense({
         source: "schedule",
         amount_g: rounded,
         entry_id: entry.entry_id,
-        local_date: local.date,
+        local_date: occ.date,
         started_at_ms: nowMs,
       });
       // Only start one dispense per tick; others wait until next tick within catch-up window.
@@ -859,22 +884,22 @@ export class Feeder {
         };
         if (opts.entry_id) eventData.entry_id = opts.entry_id;
         if (opts.command_id) eventData.command_id = opts.command_id;
-        this.enqueueEvent("feeder.failed", eventData, doneAtMs);
 
+        // §4.4 & §8.5: Mutate in_flight, event, and command_cache together and persist ONCE.
+        const queued = this.enqueueEventDeferred("feeder.failed", eventData, doneAtMs);
+        let reply: CommandReply | undefined;
         if (opts.command_id && opts.command_expires_at_ms !== undefined) {
-          const reply = this.buildReply(opts.command_id, doneAtMs, "failed", reason, dispensedG);
+          reply = this.buildReply(opts.command_id, doneAtMs, "failed", reason, dispensedG);
           this.data.command_cache.push({
             command_id: opts.command_id,
             expires_at_ms: opts.command_expires_at_ms,
             reply,
           });
-          this.persist();
-          this.emitState();
-          this.callbacks.onReply?.(reply);
-          return;
         }
         this.persist();
+        if (queued.shouldSend) this.callbacks.onEventToSend?.(queued.event);
         this.emitState();
+        if (reply) this.callbacks.onReply?.(reply);
         return;
       }
 
@@ -897,22 +922,22 @@ export class Feeder {
       if (opts.entry_id) eventData.entry_id = opts.entry_id;
       if (opts.command_id) eventData.command_id = opts.command_id;
       if (opts.actor_type) eventData.actor_type = opts.actor_type;
-      this.enqueueEvent("feeder.dispensed", eventData, doneAtMs);
 
+      // §4.4 & §8.5: Mutate in_flight, event, and command_cache together and persist ONCE.
+      const queued = this.enqueueEventDeferred("feeder.dispensed", eventData, doneAtMs);
+      let reply: CommandReply | undefined;
       if (opts.command_id && opts.command_expires_at_ms !== undefined) {
-        const reply = this.buildReply(opts.command_id, doneAtMs, "done", undefined, dispensedG);
+        reply = this.buildReply(opts.command_id, doneAtMs, "done", undefined, dispensedG);
         this.data.command_cache.push({
           command_id: opts.command_id,
           expires_at_ms: opts.command_expires_at_ms,
           reply,
         });
-        this.persist();
-        this.emitState();
-        this.callbacks.onReply?.(reply);
-        return;
       }
       this.persist();
+      if (queued.shouldSend) this.callbacks.onEventToSend?.(queued.event);
       this.emitState();
+      if (reply) this.callbacks.onReply?.(reply);
     };
 
     if (this.dispenseDurationMs <= 0) {
@@ -954,7 +979,8 @@ export class Feeder {
     };
     if (inFlight.entry_id) eventData.entry_id = inFlight.entry_id;
     if (inFlight.command_id) eventData.command_id = inFlight.command_id;
-    this.enqueueEvent("feeder.failed", eventData, nowMs);
+    // §4.4 & §8.5: Persist in_flight clear, event, and failed reply atomically in one save.
+    this.enqueueEventDeferred("feeder.failed", eventData, nowMs);
 
     if (inFlight.command_id) {
       const reply = this.buildReply(inFlight.command_id, nowMs, "failed", "interrupted", null);
@@ -968,26 +994,25 @@ export class Feeder {
   }
 
   /**
-   * §4.4: Evict expired command entries if needed to make room.
+   * §4.4: Evict expired command entries (oldest first) until there is room for a new entry.
    * Returns true if space is available without dropping any unexpired entry.
    */
   private ensureCommandCacheSpace(nowMs: number): boolean {
     if (this.data.command_cache.length < this.commandCacheCapacity) {
       return true;
     }
-    // Evict expired entries starting from oldest.
     const nextCache = [];
-    let evicted = false;
+    let remainingToEvict = this.data.command_cache.length - this.commandCacheCapacity + 1;
     for (const entry of this.data.command_cache) {
-      if (!evicted && nowMs >= entry.expires_at_ms) {
-        evicted = true;
+      if (remainingToEvict > 0 && nowMs >= entry.expires_at_ms) {
+        remainingToEvict -= 1;
         continue;
       }
       nextCache.push(entry);
     }
-    if (evicted) {
+    if (nextCache.length < this.commandCacheCapacity) {
       this.data.command_cache = nextCache;
-      return this.data.command_cache.length < this.commandCacheCapacity;
+      return true;
     }
     return false;
   }
@@ -1005,11 +1030,11 @@ export class Feeder {
     return this.data.dispense_records.length < this.dispenseRecordCapacity;
   }
 
-  private enqueueEvent(
+  private enqueueEventDeferred(
     type: DeviceEvent["type"],
     data: Record<string, unknown>,
     nowMs = this.nowFn(),
-  ): DeviceEvent {
+  ): { event: DeviceEvent; shouldSend: boolean } {
     const seq = this.data.next_seq;
     this.data.next_seq += 1;
     const event: DeviceEvent = {
@@ -1026,15 +1051,23 @@ export class Feeder {
       this.data.event_queue.shift();
       this.data.events_dropped += 1;
     }
-    const wasEmpty = this.data.event_queue.length === 0;
+    const shouldSend = this.data.event_queue.length === 0;
     this.data.event_queue.push(event);
-    this.persist();
+    return { event, shouldSend };
+  }
 
+  private enqueueEvent(
+    type: DeviceEvent["type"],
+    data: Record<string, unknown>,
+    nowMs = this.nowFn(),
+  ): DeviceEvent {
+    const queued = this.enqueueEventDeferred(type, data, nowMs);
+    this.persist();
     // §4.3: Publish only the oldest unacknowledged event.
-    if (wasEmpty) {
-      this.callbacks.onEventToSend?.(event);
+    if (queued.shouldSend) {
+      this.callbacks.onEventToSend?.(queued.event);
     }
-    return event;
+    return queued.event;
   }
 
   private buildReply(
