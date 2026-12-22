@@ -83,7 +83,7 @@ export function loadDeviceSchemas(schemasRootDir: string): DeviceSchemaValidator
   const careEventSchema = readJson(path.join(schemasRootDir, "planned", "care-event.schema.json"));
   strictAjv.addSchema(commonSchema);
   strictAjv.addSchema(careEventSchema);
-  receiverAjv.addSchema(commonSchema);
+  receiverAjv.addSchema(relaxForReceiver(commonSchema) as Record<string, unknown>);
 
   const compileStrict = (name: string): ValidateFunction => {
     const schema = readJson(path.join(devicesDir, name));

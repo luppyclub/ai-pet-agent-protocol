@@ -731,4 +731,65 @@ describe("Feeder offline schedule, DST, event queue, and crash recovery", () => 
     const res = feeder2.handleCommand(makeCmd({ command_id: "cmd_after_33", params: { amount_g: 10 } }));
     assert.equal(res, "async");
   });
+
+  it("resets schedule progress on large backward clock jump without double-feeding on small jump", () => {
+    // 1. Set schedule and run a meal in 2030, then correct clock back to 2026 -> next due meal runs.
+    const ctx = setupFeeder();
+    ctx.setClock(Date.parse("2030-05-01T08:00:00Z"));
+    ctx.feeder.handleCommand(
+      makeCmd(
+        {
+          command_id: "cmd_clock_2030",
+          type: "feeder.set_schedule",
+          params: {
+            timezone: "UTC0",
+            entries: [{ entry_id: "noon", time: "12:00", amount_g: 10 }],
+          },
+        },
+        Date.parse("2030-05-01T08:00:00Z"),
+      ),
+    );
+    ctx.ackHead();
+    ctx.setClock(Date.parse("2030-05-01T12:00:00Z"));
+    ctx.feeder.tickSchedule();
+    assert.equal(ctx.feeder.getOldestPendingEvent()?.type, "feeder.dispensed");
+    ctx.ackHead();
+
+    // Jump clock back from 2030 to 2026-12-22 11:00 -> reset happens, 12:00 runs!
+    ctx.setClock(Date.parse("2026-12-22T11:00:00Z"));
+    ctx.feeder.tickSchedule();
+    assert.equal(ctx.feeder.getPendingEventsCount(), 0);
+    ctx.setClock(Date.parse("2026-12-22T12:00:00Z"));
+    ctx.feeder.tickSchedule();
+    assert.equal(ctx.feeder.getOldestPendingEvent()?.type, "feeder.dispensed");
+    assert.equal(ctx.feeder.getOldestPendingEvent()?.data.entry_id, "noon");
+
+    // 2. Small backward clock correction (5s) after a 00:00 meal -> must NOT run again at 00:00.
+    const ctxSmall = setupFeeder();
+    ctxSmall.setClock(Date.parse("2026-12-22T23:50:00Z"));
+    ctxSmall.feeder.handleCommand(
+      makeCmd(
+        {
+          command_id: "cmd_mid_0000",
+          type: "feeder.set_schedule",
+          params: {
+            timezone: "UTC0",
+            entries: [{ entry_id: "midnight", time: "00:00", amount_g: 10 }],
+          },
+        },
+        Date.parse("2026-12-22T23:50:00Z"),
+      ),
+    );
+    ctxSmall.ackHead();
+    ctxSmall.setClock(Date.parse("2026-12-23T00:00:00Z"));
+    ctxSmall.feeder.tickSchedule();
+    assert.equal(ctxSmall.feeder.getOldestPendingEvent()?.type, "feeder.dispensed");
+    ctxSmall.ackHead();
+    // Move clock back 5 seconds to 23:59:55, then forward to 00:00:00 again.
+    ctxSmall.setClock(Date.parse("2026-12-22T23:59:55Z"));
+    ctxSmall.feeder.tickSchedule();
+    ctxSmall.setClock(Date.parse("2026-12-23T00:00:00Z"));
+    ctxSmall.feeder.tickSchedule();
+    assert.equal(ctxSmall.feeder.getPendingEventsCount(), 0);
+  });
 });

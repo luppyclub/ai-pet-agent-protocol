@@ -703,6 +703,17 @@ describe("Cloud gateway + TLS MQTT broker + simulator integration", () => {
             clock: "ok",
             events_pending: 0,
             events_dropped: 0,
+            feeder: {
+              limits: { portion_max_g: 40, daily_max_g: 120, extra_limit: true },
+              used_g: 0,
+              schedule: {
+                timezone: "UTC0",
+                extra_sched: true,
+                entries: [{ entry_id: "m1", time: "08:00", amount_g: 20, extra_entry: true }],
+              },
+              food: "ok",
+              fault: null,
+            },
             extra: 123,
           }),
           true,
@@ -806,6 +817,51 @@ describe("Cloud gateway + TLS MQTT broker + simulator integration", () => {
           (readerEvs.data.events as Array<{ seq: number; type: string }>).map((e) => e.type),
           ["feeder.filter_replaced"],
         );
+
+        // Round 2 item A: slow-body helper request revoked mid-body returns 401 and stores nothing.
+        const slowGrant = await httpJson(baseUrl3, "POST", "/v1/grants", ownerToken, {
+          helper_id: "usr_slow_0001",
+          device_ids: [dev1Id],
+          actions: ["read", "feed"],
+          expires_at: formatUtcTimestamp(serverTimeMs + 3600_000),
+        });
+        const slowToken = slowGrant.data.token as string;
+        const slowGrantId = slowGrant.data.grant_id as string;
+        const slowPayload = JSON.stringify({
+          command_id: "cmd_slow_revoked1",
+          type: "feeder.feed",
+          params: { amount_g: 5 },
+        });
+        const { request: httpRequest } = await import("node:http");
+        const slowStatus = await new Promise<number>((resolve, reject) => {
+          const req = httpRequest(
+            `${baseUrl3}/v1/devices/${dev1Id}/commands`,
+            {
+              method: "POST",
+              headers: {
+                authorization: `Bearer ${slowToken}`,
+                "content-type": "application/json",
+                "content-length": Buffer.byteLength(slowPayload),
+              },
+            },
+            (res) => {
+              res.resume();
+              res.on("end", () => resolve(res.statusCode ?? 0));
+            },
+          );
+          req.on("error", reject);
+          req.write(slowPayload.slice(0, Math.floor(slowPayload.length / 2)));
+          setTimeout(async () => {
+            try {
+              await httpJson(baseUrl3, "DELETE", `/v1/grants/${slowGrantId}`, ownerToken);
+              req.end(slowPayload.slice(Math.floor(slowPayload.length / 2)));
+            } catch (err) {
+              reject(err);
+            }
+          }, 30);
+        });
+        assert.equal(slowStatus, 401);
+        assert.equal(db.getCommand("cmd_slow_revoked1"), undefined);
 
         // Item 6: Atomic transaction between events and care_events.
         assert.throws(() => {

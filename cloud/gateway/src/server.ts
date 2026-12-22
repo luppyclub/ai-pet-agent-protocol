@@ -313,6 +313,15 @@ export function createGatewayServer(options: GatewayServerOptions): Server {
         }
 
         const body = await readJsonBody(req);
+        // §6: Re-check grant and device after async body read in case access was revoked mid-request.
+        if (!auth.authenticate(req.headers.authorization)) {
+          sendError(res, 401, "unauthorized", "Valid bearer token required");
+          return;
+        }
+        if (!db.getDevice(deviceId)) {
+          sendError(res, 404, "not_found", "Device not found");
+          return;
+        }
         // §4.4: Gateway sets actor from authenticated credential, never caller-supplied value.
         if ("actor" in body || "confirmed_by" in body) {
           sendError(res, 400, "invalid", "actor and confirmed_by cannot be supplied by the caller");

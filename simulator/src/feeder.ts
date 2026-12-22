@@ -596,19 +596,7 @@ export class Feeder {
     }
 
     this.data.schedule = schedule;
-    this.data.schedule_set_at_ms = nowMs;
-    // §8.4: Times that passed before the schedule was stored are ignored.
-    const tz = parsePosixTz(schedule.timezone)!;
-    const local = utcToLocal(tz, nowMs);
-    this.data.entry_last_date = {};
-    this.data.entry_skipped_date = {};
-    for (const entry of schedule.entries) {
-      const [h, m] = entry.time.split(":").map(Number);
-      const scheduledMs = resolveScheduledUtcMs(tz, local.year, local.month, local.day, h!, m!);
-      if (scheduledMs < nowMs) {
-        this.data.entry_last_date[entry.entry_id] = local.date;
-      }
-    }
+    this.resetScheduleProgress(schedule, nowMs);
 
     const queued = this.enqueueEventDeferred("config.changed", { changed: "schedule", command_id: commandId }, nowMs);
     const reply = this.buildReply(commandId, nowMs, "done");
@@ -618,6 +606,22 @@ export class Feeder {
     this.emitState();
     this.callbacks.onReply?.(reply);
     return reply;
+  }
+
+  /** §8.4: Times that passed before the schedule was stored are ignored. */
+  private resetScheduleProgress(schedule: Schedule, nowMs: number): void {
+    const tz = parsePosixTz(schedule.timezone)!;
+    const local = utcToLocal(tz, nowMs);
+    this.data.schedule_set_at_ms = nowMs;
+    this.data.entry_last_date = {};
+    this.data.entry_skipped_date = {};
+    for (const entry of schedule.entries) {
+      const [h, m] = entry.time.split(":").map(Number);
+      const scheduledMs = resolveScheduledUtcMs(tz, local.year, local.month, local.day, h!, m!);
+      if (scheduledMs < nowMs) {
+        this.data.entry_last_date[entry.entry_id] = local.date;
+      }
+    }
   }
 
   private handleFeedCommand(
@@ -709,6 +713,16 @@ export class Feeder {
 
     const local = utcToLocal(tz, nowMs);
     const yesterday = shiftCalendarDate(local.year, local.month, local.day, -1);
+    // The clock was corrected back by more than a day: progress stamped in the future
+    // would silence the schedule until that date, so start again from now.
+    const tomorrow = shiftCalendarDate(local.year, local.month, local.day, 1).date;
+    if (
+      (this.data.schedule_set_at_ms ?? 0) > nowMs + 24 * 3_600_000 ||
+      Object.values(this.data.entry_last_date).some((d) => d > tomorrow)
+    ) {
+      this.resetScheduleProgress(this.data.schedule, nowMs);
+      this.persist();
+    }
     const setAtMs = this.data.schedule_set_at_ms ?? -Infinity;
     const step = this.capability.step_g;
 
