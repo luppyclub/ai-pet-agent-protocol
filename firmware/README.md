@@ -29,7 +29,7 @@ an event queue that survives an outage.
 | Weighed portions (`sensing: weight`), `sensing: none` | `planned` |
 | Failure reasons `motor`, `empty`, `sensor` | `planned`; every missing pulse is reported as `jam` |
 | Fountain, litter box, scale, tracker | `planned` |
-| Gateway that pairs devices and publishes commands | `planned` |
+| Gateway that pairs devices and publishes commands | [Reference gateway](../cloud/README.md) in `cloud/`; this firmware has not been run against it |
 
 ## Try it without hardware
 
@@ -56,12 +56,13 @@ Pins are substitutions at the top of the YAML file.
 
 1. Copy `esphome/secrets.example.yaml` to `esphome/secrets.yaml` and fill it in. You need an
    MQTT broker with TLS, a CA certificate, and a separate user for this device that may use
-   only the topics in [DEVICES §3.2](../docs/DEVICES.md#32-topics).
+   only the topics in [DEVICES §3.2](../docs/DEVICES.md#32-topics). The
+   [reference gateway](../cloud/README.md) issues all of this when it pairs a device.
 2. `esphome run firmware/esphome/feeder-esp32.yaml`, over USB the first time.
 3. Set the calibration: run one portion with the button, weigh it, and set "Grams per pulse"
    on the device web page (`http://aipap-feeder.local/`).
-4. The feeder dispenses nothing until the owner sends `feeder.set_limits`. Without a gateway
-   you publish the command yourself, see the [examples](../examples/planned/devices/).
+4. The feeder dispenses nothing until the owner sends `feeder.set_limits`, through the
+   gateway API or published by you, see the [examples](../examples/planned/devices/).
 
 The configuration check refuses settings that break the profile: no CA certificate, skipped
 certificate verification, a `client_id` other than the `device_id`, a persistent session,

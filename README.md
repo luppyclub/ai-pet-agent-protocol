@@ -26,9 +26,9 @@ The protocol has three goals:
 | Booking | Idempotent request followed by business confirmation | Implemented through `create_deal`; portable AIPAP endpoints and hold semantics are `planned` |
 | Care Event Log | Append-only signed care events | `planned` |
 | Memory Export & Erasure | Signed JSON bundle and SHA-256 erasure receipt | `planned` |
-| Pet Devices (profile 0.2 draft) | MQTT messages and safety rules for feeders, fountains, litter boxes, scales, and trackers | `planned`. A [prototype feeder firmware](firmware/README.md) for ESPHome is not tested on hardware; no gateway yet |
+| Pet Devices (profile 0.2 draft) | MQTT messages and safety rules for feeders, fountains, litter boxes, scales, and trackers | Reference [self-hosted gateway and virtual feeder simulator](cloud/README.md). A [prototype feeder firmware](firmware/README.md) for ESPHome is not tested on hardware. Assistant confirmation is `planned` |
 
-The normative target and the implementation boundary are documented in [SPEC.md](SPEC.md). The [device profile](docs/DEVICES.md) describes how pet devices work offline and stay within limits they enforce themselves. [Why AIPAP has no token](docs/COMPARISON.md) explains the design choices.
+The normative target and the implementation boundary are documented in [SPEC.md](SPEC.md). The [device profile](docs/DEVICES.md) describes how pet devices work offline and stay within limits they enforce themselves; try it without hardware using the [self-hosted cloud and simulator](cloud/README.md). [Why AIPAP has no token](docs/COMPARISON.md) explains the design choices.
 
 ## Who this is for
 

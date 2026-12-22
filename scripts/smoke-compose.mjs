@@ -1,0 +1,115 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+
+const BASE = "http://127.0.0.1:8080";
+const COMPOSE = ["compose", "-f", "cloud/compose.yaml", "-f", "cloud/compose.localhost.yaml", "--profile", "simulator"];
+
+function readOwnerToken() {
+  return execFileSync("docker", [...COMPOSE, "exec", "-T", "gateway", "cat", "/secrets/owner-token"], {
+    encoding: "utf8",
+  }).trim();
+}
+
+async function api(method, path, token, body) {
+  const headers = {};
+  if (token) headers.authorization = `Bearer ${token}`;
+  if (body !== undefined) headers["content-type"] = "application/json";
+  const res = await fetch(`${BASE}${path}`, {
+    method,
+    headers,
+    body: body !== undefined ? JSON.stringify(body) : undefined,
+  });
+  return { status: res.status, data: await res.json() };
+}
+
+async function waitFor(fn, label, timeoutMs = 30_000) {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    const val = await fn();
+    if (val) return val;
+    await new Promise((r) => setTimeout(r, 500));
+  }
+  throw new Error(`Timed out waiting for: ${label}`);
+}
+
+const token = readOwnerToken();
+assert.ok(token.length >= 24, "generated owner token should be >= 24 chars");
+
+// 1. Wait for auto-paired virtual feeder to come online with description and state.
+const deviceId = await waitFor(async () => {
+  const res = await api("GET", "/v1/devices", token);
+  if (res.status !== 200) return false;
+  const online = (res.data.devices || []).find(
+    (d) => d.availability === "online" && d.description !== null && d.state !== null,
+  );
+  return online ? online.device_id : false;
+}, "virtual feeder online");
+
+// 2. Set limits.
+const lim = await api("POST", `/v1/devices/${deviceId}/commands`, token, {
+  command_id: "cmd_smoke_limits01",
+  type: "feeder.set_limits",
+  params: { portion_max_g: 40, daily_max_g: 120 },
+});
+assert.equal(lim.status, 202);
+await waitFor(async () => {
+  const st = await api("GET", `/v1/devices/${deviceId}/commands/cmd_smoke_limits01`, token);
+  return st.data.reply?.status === "done";
+}, "set_limits done");
+
+// 3. Feed 20 g.
+const feed = await api("POST", `/v1/devices/${deviceId}/commands`, token, {
+  command_id: "cmd_smoke_feed0001",
+  type: "feeder.feed",
+  params: { amount_g: 20 },
+});
+assert.equal(feed.status, 202);
+const feedReply = await waitFor(async () => {
+  const st = await api("GET", `/v1/devices/${deviceId}/commands/cmd_smoke_feed0001`, token);
+  return st.data.reply?.status === "done" ? st.data.reply : false;
+}, "feed done");
+assert.equal(feedReply.dispensed_g, 20);
+
+// 4. Reject over-portion command on the device.
+const over = await api("POST", `/v1/devices/${deviceId}/commands`, token, {
+  command_id: "cmd_smoke_over0001",
+  type: "feeder.feed",
+  params: { amount_g: 50 },
+});
+assert.equal(over.status, 202);
+const overReply = await waitFor(async () => {
+  const st = await api("GET", `/v1/devices/${deviceId}/commands/cmd_smoke_over0001`, token);
+  return st.data.reply ? st.data.reply : false;
+}, "over-portion rejected");
+assert.equal(overReply.status, "rejected");
+assert.equal(overReply.reason, "portion_limit");
+
+// 5. Verify dispensed event was stored durably.
+await waitFor(async () => {
+  const ev = await api("GET", `/v1/devices/${deviceId}/events`, token);
+  return (ev.data.events || []).some((e) => e.type === "feeder.dispensed" && e.data.amount_g === 20);
+}, "feeder.dispensed event stored");
+
+// 6. Grant & immediately revoke temporary helper access.
+const grant = await api("POST", "/v1/grants", token, {
+  helper_id: "usr_smoke_helper",
+  device_ids: [deviceId],
+  actions: ["read", "feed"],
+  expires_at: new Date(Date.now() + 3600_000).toISOString().slice(0, 19) + "Z",
+});
+assert.equal(grant.status, 201);
+const helperToken = grant.data.token;
+assert.equal((await api("GET", `/v1/devices/${deviceId}`, helperToken)).status, 200);
+assert.equal((await api("DELETE", `/v1/grants/${grant.data.grant_id}`, token)).status, 200);
+assert.equal((await api("GET", `/v1/devices/${deviceId}`, helperToken)).status, 401);
+
+// 7. Verify default compose file exposes zero ports.
+const defaultCfg = execFileSync("docker", ["compose", "-f", "cloud/compose.yaml", "config", "--format", "json"], {
+  encoding: "utf8",
+});
+const parsed = JSON.parse(defaultCfg);
+for (const [name, svc] of Object.entries(parsed.services || {})) {
+  assert.equal((svc.ports || []).length, 0, `Service ${name} must not expose ports by default`);
+}
+
+console.log(`Compose smoke test passed (device_id=${deviceId}).`);

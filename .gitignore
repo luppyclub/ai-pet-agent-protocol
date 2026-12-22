@@ -1,4 +1,6 @@
 node_modules/
+dist/
+cloud/.env
 .DS_Store
 firmware/tests/build/
 .esphome/
