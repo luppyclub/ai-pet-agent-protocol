@@ -54,7 +54,7 @@ function formatDeviceForAssistant(row: DeviceRow): Record<string, unknown> {
     description && typeof description.capabilities === "object" && description.capabilities !== null
       ? Object.keys(description.capabilities)
       : [];
-  return {
+  const result: Record<string, unknown> = {
     device_id: row.device_id,
     name: row.name,
     availability: row.availability,
@@ -63,6 +63,13 @@ function formatDeviceForAssistant(row: DeviceRow): Record<string, unknown> {
     state: sanitizeStateForPrincipal(rawState, "assistant"),
     updated_at: row.updated_at,
   };
+  if (row.bridge_source !== null) {
+    result.bridged = true;
+    result.read_only = true;
+    result.conformance = "bridged, not conformant";
+    result.bridge_source = row.bridge_source;
+  }
+  return result;
 }
 
 function jsonText(payload: unknown) {
@@ -232,6 +239,12 @@ export function createAipapMcpServer(options: {
       if (!canAccessDevice(current, device_id)) return toolError("not_found", "Device not found");
       const device = db.getDevice(device_id);
       if (!device) return toolError("not_found", "Device not found");
+      if (device.bridge_source !== null) {
+        return toolError(
+          "not_allowed",
+          "Bridged device is read-only and not conformant; feed requests are disabled",
+        );
+      }
 
       const nowMs = now();
       const ttlS = expires_in_s ?? DEFAULT_FEED_REQUEST_TTL_S;

@@ -101,6 +101,7 @@ async function readFormBody(req: IncomingMessage): Promise<URLSearchParams> {
 function formatDevice(row: DeviceRow, principal: Principal) {
   const description = row.description_json ? JSON.parse(row.description_json) : null;
   const rawState = row.state_json ? JSON.parse(row.state_json) : null;
+  const isBridged = row.bridge_source !== null;
   const result: Record<string, unknown> = {
     device_id: row.device_id,
     name: row.name,
@@ -110,6 +111,12 @@ function formatDevice(row: DeviceRow, principal: Principal) {
     created_at: row.created_at,
     updated_at: row.updated_at,
   };
+  if (isBridged) {
+    result.bridged = true;
+    result.read_only = true;
+    result.conformance = "bridged, not conformant";
+    result.bridge_source = row.bridge_source;
+  }
   if (principal.role === "owner") {
     result.pet_ids = JSON.parse(row.pet_ids_json) as string[];
   }
@@ -290,6 +297,14 @@ export function createGatewayServer(options: GatewayServerOptions): Server {
     }
     if (result.outcome === "invalid_code") {
       return { ok: false, status: 403, code: "invalid_code", message: "Invalid one-time confirmation code" };
+    }
+    if (result.outcome === "read_only") {
+      return {
+        ok: false,
+        status: 403,
+        code: "not_allowed",
+        message: "Bridged device is read-only and not conformant; commands are disabled",
+      };
     }
 
     const cmd = publishedCommand!;
@@ -697,7 +712,9 @@ export function createGatewayServer(options: GatewayServerOptions): Server {
             sendError(res, 404, "not_found", "Device not found");
             return;
           }
-          await mqtt.brokerAdmin.revokeDevice(deviceId);
+          if (row.bridge_source === null) {
+            await mqtt.brokerAdmin.revokeDevice(deviceId);
+          }
           db.unpairDevice(deviceId, formatUtcTimestamp(nowFn()));
           sendJson(res, 200, { device_id: deviceId, unpaired: true });
           return;
@@ -786,6 +803,15 @@ export function createGatewayServer(options: GatewayServerOptions): Server {
           sendError(res, 404, "not_found", "Device not found");
           return;
         }
+        if (device.bridge_source !== null) {
+          sendError(
+            res,
+            403,
+            "not_allowed",
+            "Bridged device is read-only and not conformant; commands are disabled",
+          );
+          return;
+        }
 
         const body = await readJsonBody(req);
         // §6: Re-check grant and device after async body read in case access was revoked mid-request.
@@ -793,8 +819,18 @@ export function createGatewayServer(options: GatewayServerOptions): Server {
           sendError(res, 401, "unauthorized", "Valid bearer token required");
           return;
         }
-        if (!db.getDevice(deviceId)) {
+        const currentDevice = db.getDevice(deviceId);
+        if (!currentDevice) {
           sendError(res, 404, "not_found", "Device not found");
+          return;
+        }
+        if (currentDevice.bridge_source !== null) {
+          sendError(
+            res,
+            403,
+            "not_allowed",
+            "Bridged device is read-only and not conformant; commands are disabled",
+          );
           return;
         }
         // §4.4: Gateway sets actor from authenticated credential, never caller-supplied value.

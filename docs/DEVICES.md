@@ -313,3 +313,20 @@ Example: [care-event-feeding.json](../examples/planned/devices/care-event-feedin
 - Anyone with physical access to a device can read or replace its firmware unless the hardware prevents it.
 - A device is not a guarantee that a pet is fed. Food can run out, jam, or go uneaten, and hardware can fail.
 - Firmware updates, calibration procedure, local setup screens, and the gateway's API are not specified here.
+
+## 13. Bridged devices (not conformant)
+
+Existing vendor devices that already run locally through third-party projects such as [petlibro-local](https://github.com/smcneece/petlibro-local) (MIT) may be exposed in the gateway as **read-only bridged devices**. The gateway does not replace `petlibro-local`; it passively subscribes to the local MQTT broker's `post` topics for supported dry-grain Petlibro feeders (`PLAF103`, `PLAF301`, `PLAF108`, `PLAF203`) as documented in `petlibro-local`'s `docs/mqtt-protocol.md`.
+
+Such a device is **bridged, not conformant** and MUST be marked with `conformance: "bridged, not conformant"`, `bridged: true`, and `read_only: true` in its device description, state, and gateway responses because it does not satisfy the mandatory rules in [§5](#5-safety-rules):
+
+- **Transport and keys.** Petlibro devices use plaintext MQTT on port 1883 without TLS and without per-device keys.
+- **No device-side AIPAP limits or expiry.** Vendor firmware does not enforce AIPAP portion/daily limits or expiring replay-safe commands.
+- **Units.** Vendor `GRAIN_OUTPUT_EVENT` reports portions (`actualGrainNum`), not grams. `amount_g` stays `null` unless the operator explicitly configures a calibration factor (`gramsPerPortion`).
+- **Read-only.** Feed and configuration commands (`POST /v1/devices/{id}/commands`, MCP `feed_request`, and `feed_requests/{id}/confirm`) are rejected with `not_allowed`. The bridge never publishes to vendor `sub` topics.
+- **No device-authenticated care events.** Because the feeder is not authenticated with a per-device key over TLS, the gateway does not sign `care_events` for bridged events (see [§10](#10-care-event-log)).
+- **Deduplication.** Completed `GRAIN_OUTPUT_EVENT` messages (`finished: true`, `actualGrainNum > 0`) are stored once in the gateway event log using a persistent deduplication key (`msgId` when present). Messages carrying `linkId` are ignored.
+
+No `petkit-local` (GPL-3.0) code is used or copied.
+
+Status: **not tested on real Petlibro hardware**. Verification covers automated tests built from the messages documented in `petlibro-local`.

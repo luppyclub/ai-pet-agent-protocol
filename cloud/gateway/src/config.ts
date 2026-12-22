@@ -1,5 +1,13 @@
 import { readFileSync } from "node:fs";
 
+export interface PetlibroBridgeConfig {
+  brokerUrl: string;
+  username?: string;
+  password?: string;
+  allowedSerials?: string[];
+  gramsPerPortion: number | null;
+}
+
 export interface GatewayConfig {
   httpHost: string;
   httpPort: number;
@@ -15,6 +23,7 @@ export interface GatewayConfig {
   caCertPath: string;
   ownerId: string;
   ownerToken: string;
+  petlibroBridge: PetlibroBridgeConfig | null;
 }
 
 function readSecret(envValue: string | undefined, filePath: string | undefined, name: string): string {
@@ -57,6 +66,42 @@ export function loadConfig(): GatewayConfig {
     "AIPAP_BROKER_PASSWORD / AIPAP_BROKER_PASSWORD_FILE",
   );
 
+  let petlibroBridge: PetlibroBridgeConfig | null = null;
+  const petlibroBrokerUrl = process.env.AIPAP_PETLIBRO_BROKER_URL?.trim();
+  if (petlibroBrokerUrl) {
+    if (!petlibroBrokerUrl.startsWith("mqtt://") && !petlibroBrokerUrl.startsWith("mqtts://")) {
+      throw new Error("AIPAP_PETLIBRO_BROKER_URL must use mqtt:// or mqtts://");
+    }
+    const password =
+      process.env.AIPAP_PETLIBRO_PASSWORD?.trim() ||
+      (process.env.AIPAP_PETLIBRO_PASSWORD_FILE?.trim()
+        ? readFileSync(process.env.AIPAP_PETLIBRO_PASSWORD_FILE.trim(), "utf8").trim()
+        : undefined);
+    const serialsRaw = process.env.AIPAP_PETLIBRO_SERIALS?.trim();
+    const allowedSerials = serialsRaw
+      ? serialsRaw
+          .split(",")
+          .map((s) => s.trim())
+          .filter((s) => s.length > 0)
+      : undefined;
+    const gramsRaw = process.env.AIPAP_PETLIBRO_GRAMS_PER_PORTION?.trim();
+    let gramsPerPortion: number | null = null;
+    if (gramsRaw) {
+      const parsed = Number(gramsRaw);
+      if (!Number.isFinite(parsed) || parsed <= 0) {
+        throw new Error("AIPAP_PETLIBRO_GRAMS_PER_PORTION must be a positive number");
+      }
+      gramsPerPortion = parsed;
+    }
+    petlibroBridge = {
+      brokerUrl: petlibroBrokerUrl,
+      username: process.env.AIPAP_PETLIBRO_USERNAME?.trim() || undefined,
+      password: password || undefined,
+      allowedSerials,
+      gramsPerPortion,
+    };
+  }
+
   return {
     httpHost: process.env.AIPAP_HTTP_HOST ?? "0.0.0.0",
     httpPort: Number(process.env.AIPAP_HTTP_PORT ?? "8080"),
@@ -72,5 +117,6 @@ export function loadConfig(): GatewayConfig {
     caCertPath,
     ownerId: process.env.AIPAP_OWNER_ID ?? "usr_owner_local",
     ownerToken,
+    petlibroBridge,
   };
 }
