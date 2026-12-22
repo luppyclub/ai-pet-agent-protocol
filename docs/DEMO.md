@@ -143,6 +143,8 @@ curl -sf -X POST -H "Content-Type: application/json" \
 
 Running the confirmation a second time returns `409 Conflict` and sends no extra command. The command that ran is marked `actor.type: "assistant"` and `confirmed_by.type: "owner"`, and the virtual feeder still checks its own portion and daily limits.
 
+**Security note:** in a real setup, do not give the assistant shell or Docker access on the same host as the gateway. A process with host shell access can read `/secrets/owner-token` and the gateway logs (including one-time confirmation codes), bypassing the human-confirmation boundary.
+
 ## 6. Clean up
 
 Stop all containers and delete all generated volumes, keys, and events:

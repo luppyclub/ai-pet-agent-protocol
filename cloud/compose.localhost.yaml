@@ -2,6 +2,8 @@
 # Usage: docker compose -f cloud/compose.yaml -f cloud/compose.localhost.yaml up -d --build
 services:
   gateway:
+    environment:
+      AIPAP_PUBLIC_URL: ${AIPAP_PUBLIC_URL:-http://127.0.0.1:${AIPAP_HTTP_PORT:-8080}}
     ports:
       - "127.0.0.1:${AIPAP_HTTP_PORT:-8080}:8080"
   mosquitto:

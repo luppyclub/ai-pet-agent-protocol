@@ -1,5 +1,13 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
-import { Authenticator, canAccessDevice, hasAction, type GrantPrincipalType, type Principal } from "./auth.js";
+import {
+  Authenticator,
+  canAccessDevice,
+  hasAction,
+  sanitizeEventForPrincipal,
+  sanitizeStateForPrincipal,
+  type GrantPrincipalType,
+  type Principal,
+} from "./auth.js";
 import { CONFIRM_PAGE_HEADERS, renderConfirmErrorPage, renderConfirmPage } from "./confirm-page.js";
 import { canonicalizeJson, randomId, randomSecret, sha256Hex, type SigningKeyPair } from "./crypto.js";
 import type { DeviceRow, FeedRequestRow, GatewayDatabase, GrantRow } from "./db.js";
@@ -90,18 +98,6 @@ async function readFormBody(req: IncomingMessage): Promise<URLSearchParams> {
   return new URLSearchParams(raw.toString("utf8"));
 }
 
-/**
- * §9: Strip tracker.position for helpers (sensitive location data).
- */
-function sanitizeStateForPrincipal(state: unknown, principal: Principal): unknown {
-  if (principal.role === "owner" || !state || typeof state !== "object") return state;
-  const copy = structuredClone(state) as Record<string, unknown>;
-  if (copy.tracker && typeof copy.tracker === "object") {
-    (copy.tracker as Record<string, unknown>).position = null;
-  }
-  return copy;
-}
-
 function formatDevice(row: DeviceRow, principal: Principal) {
   const description = row.description_json ? JSON.parse(row.description_json) : null;
   const rawState = row.state_json ? JSON.parse(row.state_json) : null;
@@ -110,7 +106,7 @@ function formatDevice(row: DeviceRow, principal: Principal) {
     name: row.name,
     availability: row.availability,
     description,
-    state: sanitizeStateForPrincipal(rawState, principal),
+    state: sanitizeStateForPrincipal(rawState, principal.role),
     created_at: row.created_at,
     updated_at: row.updated_at,
   };
@@ -134,7 +130,7 @@ function formatGrant(row: GrantRow) {
   };
 }
 
-function formatFeedRequest(row: FeedRequestRow, publicUrl?: string) {
+function formatFeedRequest(row: FeedRequestRow, nowMs: number, publicUrl?: string) {
   const baseUrl = publicUrl ? publicUrl.replace(/\/$/, "") : "";
   return {
     request_id: row.request_id,
@@ -142,7 +138,7 @@ function formatFeedRequest(row: FeedRequestRow, publicUrl?: string) {
     amount_g: row.amount_g,
     reason: row.reason,
     assistant_id: row.assistant_id,
-    status: row.status,
+    status: effectiveFeedRequestStatus(row, nowMs),
     created_at: row.created_at,
     expires_at: row.expires_at,
     confirmed_at: row.confirmed_at,
@@ -315,7 +311,7 @@ export function createGatewayServer(options: GatewayServerOptions): Server {
       ok: true,
       status: 202,
       data: {
-        ...formatFeedRequest(result.request, publicUrl),
+        ...formatFeedRequest(result.request, nowMs, publicUrl),
         command: cmd,
       },
     };
@@ -350,7 +346,7 @@ export function createGatewayServer(options: GatewayServerOptions): Server {
     return {
       ok: true,
       status: 200,
-      data: formatFeedRequest(result.request, publicUrl),
+      data: formatFeedRequest(result.request, nowMs, publicUrl),
     };
   }
 
@@ -525,11 +521,20 @@ export function createGatewayServer(options: GatewayServerOptions): Server {
         return;
       }
 
-      // MCP Streamable HTTP endpoint (stateless).
+      // MCP Streamable HTTP endpoint (stateless). Accepts assistant grants only (§7).
       if (pathname === "/mcp") {
         const principal = auth.authenticate(req.headers.authorization);
         if (!principal) {
           sendError(res, 401, "unauthorized", "Valid bearer token required");
+          return;
+        }
+        if (principal.role !== "assistant") {
+          sendError(
+            res,
+            403,
+            "forbidden",
+            "MCP requires an assistant grant (principal_type: 'assistant'). Create one with POST /v1/grants so the assistant cannot confirm its own requests.",
+          );
           return;
         }
         if (method !== "POST") {
@@ -550,6 +555,15 @@ export function createGatewayServer(options: GatewayServerOptions): Server {
         const currentPrincipal = auth.authenticate(req.headers.authorization);
         if (!currentPrincipal) {
           sendError(res, 401, "unauthorized", "Valid bearer token required");
+          return;
+        }
+        if (currentPrincipal.role !== "assistant") {
+          sendError(
+            res,
+            403,
+            "forbidden",
+            "MCP requires an assistant grant (principal_type: 'assistant').",
+          );
           return;
         }
         await handleMcpPostRequest({
@@ -581,15 +595,17 @@ export function createGatewayServer(options: GatewayServerOptions): Server {
           sendError(res, 403, "forbidden", "Owner or helper with feed action required");
           return;
         }
+        const nowMs = nowFn();
+        const nowIso = formatUtcTimestamp(nowMs);
         const statusParam = url.searchParams.get("status") ?? undefined;
         const allowedStatuses = new Set(["pending", "confirmed", "denied", "expired"]);
         const statusFilter = statusParam && allowedStatuses.has(statusParam) ? statusParam : undefined;
         const rows =
           principal.role === "owner"
-            ? db.listFeedRequests(undefined, statusFilter)
-            : db.listFeedRequests(principal.device_ids, statusFilter);
+            ? db.listFeedRequests(undefined, statusFilter, nowIso)
+            : db.listFeedRequests(principal.device_ids, statusFilter, nowIso);
         sendJson(res, 200, {
-          feed_requests: rows.map((r) => formatFeedRequest(r, publicUrl)),
+          feed_requests: rows.map((r) => formatFeedRequest(r, nowMs, publicUrl)),
         });
         return;
       }
@@ -605,7 +621,7 @@ export function createGatewayServer(options: GatewayServerOptions): Server {
           sendError(res, 404, "not_found", "Feed request not found");
           return;
         }
-        sendJson(res, 200, formatFeedRequest(row, publicUrl));
+        sendJson(res, 200, formatFeedRequest(row, nowFn(), publicUrl));
         return;
       }
 
@@ -726,11 +742,11 @@ export function createGatewayServer(options: GatewayServerOptions): Server {
           return;
         }
         const sinceSeq = Number(url.searchParams.get("since_seq") ?? "0") || 0;
-        const limit = Number(url.searchParams.get("limit") ?? "100") || 100;
-        // §9: Omit tracker.zone events for helpers (location data).
+        const limit = Math.min(Number(url.searchParams.get("limit") ?? "100") || 100, 500);
+        // §9 & SPEC §18: Omit tracker.zone events for helpers/assistants; strip exact pet weight for assistants.
         const rows = db.listEvents(deviceId, sinceSeq, limit, principal.role !== "owner");
         sendJson(res, 200, {
-          events: rows.map((r) => JSON.parse(r.payload_json)),
+          events: rows.map((r) => sanitizeEventForPrincipal(JSON.parse(r.payload_json), principal.role)),
         });
         return;
       }

@@ -235,6 +235,7 @@ describe("MCP server and human-confirmed feed requests", () => {
       publicBrokerUrl: brokerUrl,
       caCertPem: certs.caCert.toString("utf8"),
       ownerId: "usr_owner_01",
+      publicUrl: "http://127.0.0.1:8080",
       onFeedRequestCreated: (notice) => {
         notices.set(notice.request_id, notice);
       },
@@ -290,11 +291,21 @@ describe("MCP server and human-confirmed feed requests", () => {
         return (st.data.reply as { status?: string } | null)?.status === "done";
       });
 
-      // 1. Unauthenticated /mcp and wrong methods are rejected.
+      // 1. Unauthenticated /mcp -> 401; owner token on /mcp -> 403 (must use assistant grant).
       assert.equal((await fetch(`${baseUrl}/mcp`, { method: "POST" })).status, 401);
       assert.equal(
-        (await fetch(`${baseUrl}/mcp`, { method: "GET", headers: { authorization: `Bearer ${ownerToken}` } })).status,
-        405,
+        (
+          await fetch(`${baseUrl}/mcp`, {
+            method: "POST",
+            headers: {
+              authorization: `Bearer ${ownerToken}`,
+              "content-type": "application/json",
+              accept: "application/json, text/event-stream",
+            },
+            body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
+          })
+        ).status,
+        403,
       );
 
       // 2. Assistant grants cannot hold direct 'feed' permission.
@@ -337,7 +348,11 @@ describe("MCP server and human-confirmed feed requests", () => {
       assert.equal(assistantGrant.status, 201);
       const assistantToken = assistantGrant.data.token as string;
 
-      // 4. Verify exact MCP tool list (no limits/schedule/grants tools).
+      // 4. Wrong method on /mcp with assistant token returns 405; verify exact MCP tool list.
+      assert.equal(
+        (await fetch(`${baseUrl}/mcp`, { method: "GET", headers: { authorization: `Bearer ${assistantToken}` } })).status,
+        405,
+      );
       const assistantClient = await connectMcpClient(baseUrl, assistantToken);
       clients.push(assistantClient);
       const toolsRes = await assistantClient.listTools();
@@ -376,7 +391,7 @@ describe("MCP server and human-confirmed feed requests", () => {
       assert.equal((await httpJson(baseUrl, "GET", "/v1/grants", assistantToken)).status, 403);
       assert.equal((await httpJson(baseUrl, "GET", "/v1/feed-requests", assistantToken)).status, 403);
 
-      // 7. Read-only tokens (both assistant and helper) CANNOT create a feed_request.
+      // 7. Read-only assistant token cannot create a feed_request; helper token is rejected on /mcp (403).
       const roClient = await connectMcpClient(baseUrl, roToken);
       clients.push(roClient);
       const roList = parseToolJson(await roClient.callTool({ name: "devices_list", arguments: {} }));
@@ -388,13 +403,20 @@ describe("MCP server and human-confirmed feed requests", () => {
       assert.equal(roFeed.isError, true);
       assert.equal(db.listFeedRequests().length, 0);
 
-      const helperRoClient = await connectMcpClient(baseUrl, helperRoToken);
-      clients.push(helperRoClient);
-      const helperRoFeed = await helperRoClient.callTool({
-        name: "feed_request",
-        arguments: { device_id: dev1Id, amount_g: 15 },
-      });
-      assert.equal(helperRoFeed.isError, true);
+      assert.equal(
+        (
+          await fetch(`${baseUrl}/mcp`, {
+            method: "POST",
+            headers: {
+              authorization: `Bearer ${helperRoToken}`,
+              "content-type": "application/json",
+              accept: "application/json, text/event-stream",
+            },
+            body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
+          })
+        ).status,
+        403,
+      );
       assert.equal(db.listFeedRequests().length, 0);
 
       // 8. Assistant feed_request creates a pending request and dispenses NO food without confirmation.
@@ -407,6 +429,7 @@ describe("MCP server and human-confirmed feed requests", () => {
       assert.equal(reqPayload.status, "pending_confirmation");
       assert.equal("confirm_code" in reqPayload, false);
       assert.equal("code" in reqPayload, false);
+      assert.match(String(reqPayload.confirm_url), /^http:\/\/127\.0\.0\.1:8080\/confirm\/freq_/);
       const requestId = reqPayload.request_id as string;
       const notice = notices.get(requestId);
       assert.ok(notice && notice.confirm_code.length >= 16);
@@ -519,7 +542,7 @@ describe("MCP server and human-confirmed feed requests", () => {
       );
       assert.equal(feeder1.getState().feeder.used_g, 30);
 
-      // 12. Expired request cannot be confirmed.
+      // 12. Expired request cannot be confirmed and reports effective status 'expired'.
       const req4 = parseToolJson(
         await assistantClient.callTool({
           name: "feed_request",
@@ -528,57 +551,191 @@ describe("MCP server and human-confirmed feed requests", () => {
       );
       const req4Id = req4.request_id as string;
       serverTimeMs += 31_000;
+      const req4Get = await httpJson(baseUrl, "GET", `/v1/feed-requests/${req4Id}`, ownerToken);
+      assert.equal(req4Get.status, 200);
+      assert.equal(req4Get.data.status, "expired");
+      const pendingList = await httpJson(baseUrl, "GET", "/v1/feed-requests?status=pending", ownerToken);
+      assert.equal(
+        (pendingList.data.feed_requests as Array<{ request_id: string }>).some((r) => r.request_id === req4Id),
+        false,
+      );
+      const expiredList = await httpJson(baseUrl, "GET", "/v1/feed-requests?status=expired", ownerToken);
+      assert.equal(
+        (expiredList.data.feed_requests as Array<{ request_id: string }>).some((r) => r.request_id === req4Id),
+        true,
+      );
       assert.equal(
         (await httpJson(baseUrl, "POST", `/v1/feed-requests/${req4Id}/confirm`, ownerToken, {})).status,
         410,
       );
       assert.equal(feeder1.getState().feeder.used_g, 30);
 
-      // 13. Privacy: tracker.position and tracker.zone are stripped from MCP even for owner token.
+      // 13. Privacy: tracker.position, tracker.zone, and exact pet weight_g are stripped from BOTH /mcp
+      //     and HTTP endpoints for assistant grants, while owner HTTP retains them and feeder portions stay.
+      const tsNow = formatUtcTimestamp(serverTimeMs);
       db.updateState(
         dev1Id,
         JSON.stringify({
           aipap_version: "0.2",
           device_id: dev1Id,
-          at: formatUtcTimestamp(serverTimeMs),
+          at: tsNow,
           clock: "ok",
           events_pending: 0,
           events_dropped: 0,
+          scale: { weight_g: 4320 },
           tracker: { battery_pct: 90, position: { lat: 1.23, lon: 4.56 } },
         }),
-        formatUtcTimestamp(serverTimeMs),
+        tsNow,
       );
       db.insertEvent(
         dev1Id,
-        999,
-        formatUtcTimestamp(serverTimeMs),
+        995,
+        tsNow,
         "tracker.zone",
         JSON.stringify({
           aipap_version: "0.2",
           device_id: dev1Id,
-          seq: 999,
-          occurred_at: formatUtcTimestamp(serverTimeMs),
+          seq: 995,
+          occurred_at: tsNow,
           type: "tracker.zone",
           data: { zone_id: "home", transition: "enter" },
         }),
-        formatUtcTimestamp(serverTimeMs),
+        tsNow,
       );
-      const ownerClient = await connectMcpClient(baseUrl, ownerToken);
-      clients.push(ownerClient);
-      const ownerStatus = parseToolJson(
-        await ownerClient.callTool({ name: "device_status", arguments: { device_id: dev1Id } }),
+      db.insertEvent(
+        dev1Id,
+        996,
+        tsNow,
+        "scale.reading",
+        JSON.stringify({
+          aipap_version: "0.2",
+          device_id: dev1Id,
+          seq: 996,
+          occurred_at: tsNow,
+          type: "scale.reading",
+          data: { weight_g: 4320 },
+        }),
+        tsNow,
       );
-      assert.equal(
-        ((ownerStatus.state as { tracker: { position: unknown } }).tracker).position,
+      db.insertEvent(
+        dev1Id,
+        997,
+        tsNow,
+        "litter_box.visit",
+        JSON.stringify({
+          aipap_version: "0.2",
+          device_id: dev1Id,
+          seq: 997,
+          occurred_at: tsNow,
+          type: "litter_box.visit",
+          data: { duration_s: 45, weight_g: 4310 },
+        }),
+        tsNow,
+      );
+      // Meal with unset clock (occurred_at: null) must still appear under `since` via received_at fallback.
+      db.insertEvent(
+        dev1Id,
+        998,
         null,
+        "feeder.dispensed",
+        JSON.stringify({
+          aipap_version: "0.2",
+          device_id: dev1Id,
+          seq: 998,
+          occurred_at: null,
+          type: "feeder.dispensed",
+          data: { source: "schedule", amount_g: 15, measurement: "calibrated", entry_id: "morning" },
+        }),
+        tsNow,
       );
-      const ownerEvents = parseToolJson(
-        await ownerClient.callTool({ name: "events_list", arguments: { device_id: dev1Id } }),
+
+      // MCP checks using assistant grant.
+      const mcpStatus = parseToolJson(
+        await assistantClient.callTool({ name: "device_status", arguments: { device_id: dev1Id } }),
       );
-      assert.equal(
-        (ownerEvents.events as Array<{ type: string }>).some((e) => e.type === "tracker.zone"),
-        false,
+      const mcpState = mcpStatus.state as {
+        tracker: { position: unknown };
+        scale: { weight_g: unknown };
+      };
+      assert.equal(mcpState.tracker.position, null);
+      assert.equal(mcpState.scale.weight_g, null);
+
+      const mcpEvents = parseToolJson(
+        await assistantClient.callTool({
+          name: "events_list",
+          arguments: { device_id: dev1Id, since_seq: 994, since: "2026-12-22T00:00:00Z", limit: 2 },
+        }),
       );
+      assert.equal(mcpEvents.has_more, true);
+      assert.equal(mcpEvents.next_since_seq, 997);
+      const page1 = mcpEvents.events as Array<{
+        seq: number;
+        type: string;
+        data: Record<string, unknown>;
+        received_at: string;
+      }>;
+      assert.deepEqual(
+        page1.map((e) => e.type),
+        ["scale.reading", "litter_box.visit"],
+      );
+      assert.equal("weight_g" in page1[0]!.data, false);
+      assert.equal("weight_g" in page1[1]!.data, false);
+      assert.equal(page1[1]!.data.duration_s, 45);
+      assert.equal(page1[0]!.received_at, tsNow);
+
+      const mcpEventsPage2 = parseToolJson(
+        await assistantClient.callTool({
+          name: "events_list",
+          arguments: {
+            device_id: dev1Id,
+            since_seq: mcpEvents.next_since_seq as number,
+            since: "2026-12-22T00:00:00Z",
+            limit: 2,
+          },
+        }),
+      );
+      assert.equal(mcpEventsPage2.has_more, false);
+      assert.equal(mcpEventsPage2.next_since_seq, null);
+      const page2 = mcpEventsPage2.events as Array<{
+        seq: number;
+        type: string;
+        occurred_at: string | null;
+        data: Record<string, unknown>;
+        received_at: string;
+      }>;
+      assert.equal(page2.length, 1);
+      assert.equal(page2[0]!.seq, 998);
+      assert.equal(page2[0]!.occurred_at, null);
+      assert.equal(page2[0]!.received_at, tsNow);
+      assert.equal(page2[0]!.data.amount_g, 15);
+
+      // HTTP checks for assistant grant vs owner.
+      const httpAssistantDev = await httpJson(baseUrl, "GET", `/v1/devices/${dev1Id}`, assistantToken);
+      assert.equal((httpAssistantDev.data.state as { scale: { weight_g: unknown } }).scale.weight_g, null);
+      assert.equal((httpAssistantDev.data.state as { tracker: { position: unknown } }).tracker.position, null);
+      const httpAssistantEvents = await httpJson(
+        baseUrl,
+        "GET",
+        `/v1/devices/${dev1Id}/events?since_seq=994`,
+        assistantToken,
+      );
+      const haEvents = httpAssistantEvents.data.events as Array<{ type: string; data: Record<string, unknown> }>;
+      assert.equal(haEvents.some((e) => e.type === "tracker.zone"), false);
+      assert.equal("weight_g" in haEvents.find((e) => e.type === "scale.reading")!.data, false);
+      assert.equal("weight_g" in haEvents.find((e) => e.type === "litter_box.visit")!.data, false);
+      assert.equal(haEvents.find((e) => e.type === "feeder.dispensed")!.data.amount_g, 15);
+
+      const httpOwnerDev = await httpJson(baseUrl, "GET", `/v1/devices/${dev1Id}`, ownerToken);
+      assert.equal((httpOwnerDev.data.state as { scale: { weight_g: unknown } }).scale.weight_g, 4320);
+      const httpOwnerEvents = await httpJson(
+        baseUrl,
+        "GET",
+        `/v1/devices/${dev1Id}/events?since_seq=994`,
+        ownerToken,
+      );
+      const hoEvents = httpOwnerEvents.data.events as Array<{ type: string; data: Record<string, unknown> }>;
+      assert.equal(hoEvents.find((e) => e.type === "scale.reading")!.data.weight_g, 4320);
+      assert.equal(hoEvents.find((e) => e.type === "litter_box.visit")!.data.weight_g, 4310);
 
       // 14. Revoking the assistant's grant blocks confirmation of its pending request.
       const req5 = parseToolJson(

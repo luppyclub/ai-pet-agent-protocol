@@ -343,14 +343,16 @@ export class GatewayDatabase {
     sinceIso?: string,
     eventType?: string,
   ): EventRow[] {
-    const clamped = Math.max(1, Math.min(limit, 500));
+    // Allow up to 501 so callers requesting max limit (500) can detect has_more with limit + 1.
+    const clamped = Math.max(1, Math.min(limit, 501));
     const clauses = ["device_id = ?", "seq > ?"];
     const params: Array<string | number> = [deviceId, sinceSeq];
     if (excludeLocation) {
       clauses.push("type != 'tracker.zone'");
     }
     if (sinceIso) {
-      clauses.push("occurred_at IS NOT NULL AND occurred_at >= ?");
+      // §4.3: Devices with an unset clock emit occurred_at: null; fall back to received_at so meals are not dropped.
+      clauses.push("COALESCE(occurred_at, received_at) >= ?");
       params.push(sinceIso);
     }
     if (eventType) {
@@ -522,7 +524,7 @@ export class GatewayDatabase {
       .get(requestId) as FeedRequestRow | undefined;
   }
 
-  listFeedRequests(allowedDeviceIds?: string[], statusFilter?: string): FeedRequestRow[] {
+  listFeedRequests(allowedDeviceIds?: string[], statusFilter?: string, nowIso?: string): FeedRequestRow[] {
     const clauses: string[] = [];
     const params: string[] = [];
     if (allowedDeviceIds !== undefined) {
@@ -531,8 +533,16 @@ export class GatewayDatabase {
       params.push(...allowedDeviceIds);
     }
     if (statusFilter) {
-      clauses.push("status = ?");
-      params.push(statusFilter);
+      if (statusFilter === "pending" && nowIso) {
+        clauses.push("status = 'pending' AND expires_at > ?");
+        params.push(nowIso);
+      } else if (statusFilter === "expired" && nowIso) {
+        clauses.push("(status = 'expired' OR (status = 'pending' AND expires_at <= ?))");
+        params.push(nowIso);
+      } else {
+        clauses.push("status = ?");
+        params.push(statusFilter);
+      }
     }
     const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
     return this.db

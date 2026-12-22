@@ -142,9 +142,15 @@ assert.equal(reqRes.status, 200);
 const reqPayload = JSON.parse(reqRes.data.result.content[0].text);
 assert.equal(reqPayload.status, "pending_confirmation");
 assert.equal("confirm_code" in reqPayload, false);
+assert.ok(
+  typeof reqPayload.confirm_url === "string" && reqPayload.confirm_url.startsWith(`${BASE}/confirm/`),
+  `confirm_url should be an absolute URL starting with ${BASE}/confirm/, got: ${reqPayload.confirm_url}`,
+);
+const confirmPageRes = await fetch(reqPayload.confirm_url);
+assert.equal(confirmPageRes.status, 200, "confirm_url should open with HTTP 200");
 
 const logs = execFileSync("docker", [...COMPOSE, "logs", "--no-color", "gateway"], { encoding: "utf8" });
-const codeMatch = new RegExp(`id=${reqPayload.request_id}\\b.*?code=([A-Za-z0-9_-]+)`).exec(logs);
+const codeMatch = new RegExp(`id=${reqPayload.request_id}(?=\\s).*?code=([A-Za-z0-9_-]+)`).exec(logs);
 assert.ok(codeMatch, "gateway logs should contain one-time code for pending feed_request");
 const confirm1 = await api("POST", `/v1/feed-requests/${reqPayload.request_id}/confirm`, undefined, {
   code: codeMatch[1],

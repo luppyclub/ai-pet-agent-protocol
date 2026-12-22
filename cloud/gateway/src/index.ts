@@ -37,7 +37,7 @@ async function main(): Promise<void> {
     publicBrokerUrl: cfg.publicBrokerUrl,
     caCertPem,
     ownerId: cfg.ownerId,
-    publicUrl: process.env.AIPAP_PUBLIC_URL,
+    publicUrl: cfg.publicUrl,
     onFeedRequestCreated: (notice) => {
       console.log(
         `[feed-request] pending id=${notice.request_id} device=${notice.device_id} amount_g=${notice.amount_g} expires_at=${notice.expires_at} code=${notice.confirm_code} url=${notice.confirm_url}`,

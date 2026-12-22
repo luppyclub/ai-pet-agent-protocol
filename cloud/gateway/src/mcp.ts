@@ -2,7 +2,14 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { z } from "zod";
-import { Authenticator, canAccessDevice, hasAction, type Principal } from "./auth.js";
+import {
+  Authenticator,
+  canAccessDevice,
+  hasAction,
+  sanitizeEventForPrincipal,
+  sanitizeStateForPrincipal,
+  type Principal,
+} from "./auth.js";
 import { randomId, randomSecret, sha256Hex } from "./crypto.js";
 import type { DeviceRow, GatewayDatabase } from "./db.js";
 import { formatUtcTimestamp } from "./mqtt.js";
@@ -40,18 +47,6 @@ function parseStrictUtcTimestamp(value: string): string | null {
   return value;
 }
 
-/**
- * §9 & SPEC §18: Never expose tracker.position to assistants via MCP.
- */
-function sanitizeStateForAssistant(state: unknown): unknown {
-  if (!state || typeof state !== "object") return state;
-  const copy = structuredClone(state) as Record<string, unknown>;
-  if (copy.tracker && typeof copy.tracker === "object") {
-    (copy.tracker as Record<string, unknown>).position = null;
-  }
-  return copy;
-}
-
 function formatDeviceForAssistant(row: DeviceRow): Record<string, unknown> {
   const description = row.description_json ? (JSON.parse(row.description_json) as Record<string, unknown>) : null;
   const rawState = row.state_json ? JSON.parse(row.state_json) : null;
@@ -65,7 +60,7 @@ function formatDeviceForAssistant(row: DeviceRow): Record<string, unknown> {
     availability: row.availability,
     capabilities,
     description,
-    state: sanitizeStateForAssistant(rawState),
+    state: sanitizeStateForPrincipal(rawState, "assistant"),
     updated_at: row.updated_at,
   };
 }
@@ -95,7 +90,11 @@ export function createAipapMcpServer(options: {
   const { authHeader, db, auth, publicUrl, now, onFeedRequestCreated } = options;
   const baseUrl = publicUrl ? publicUrl.replace(/\/$/, "") : "";
 
-  const recheckAuth = (): Principal | null => auth.authenticate(authHeader);
+  const recheckAuth = (): Principal | null => {
+    const current = auth.authenticate(authHeader);
+    if (!current || current.role !== "assistant") return null;
+    return current;
+  };
 
   const server = new McpServer(
     { name: "aipap-gateway", version: "0.2.0" },
@@ -148,7 +147,7 @@ export function createAipapMcpServer(options: {
     {
       title: "List pet device events",
       description:
-        "List stored events ordered by seq (tracker.zone events are omitted). Note: feeder.dispensed means food left the hopper, not that the pet ate it.",
+        "List stored events ordered oldest first (seq ascending). Pass 'since' when checking today's meals; when has_more is true, call again with since_seq set to next_since_seq. Events with occurred_at: null (device clock unset) are matched against received_at (returned beside each event). tracker.zone and exact weight_g fields are omitted. Note: feeder.dispensed means food left the hopper, not that the pet ate it.",
       inputSchema: {
         device_id: z.string().regex(MESSAGE_ID_RE).describe("Opaque device identifier"),
         since_seq: z.number().int().min(0).optional().describe("Return events with seq greater than this value"),
@@ -156,7 +155,7 @@ export function createAipapMcpServer(options: {
           .string()
           .regex(UTC_TIMESTAMP_RE)
           .optional()
-          .describe("Optional UTC lower bound on occurred_at (YYYY-MM-DDTHH:MM:SSZ)"),
+          .describe("Optional UTC lower bound on COALESCE(occurred_at, received_at) (YYYY-MM-DDTHH:MM:SSZ)"),
         type: z.string().min(1).max(64).optional().describe("Optional exact event type filter, e.g. feeder.dispensed"),
         limit: z.number().int().min(1).max(500).optional().describe("Maximum events to return (default 100)"),
       },
@@ -164,7 +163,7 @@ export function createAipapMcpServer(options: {
     },
     async ({ device_id, since_seq, since, type, limit }) => {
       const current = recheckAuth();
-      if (!current) return toolError("unauthorized", "Valid bearer token required");
+      if (!current) return toolError("unauthorized", "Valid assistant bearer token required");
       if (!hasAction(current, "read")) return toolError("forbidden", "Read action required");
       if (!canAccessDevice(current, device_id)) return toolError("not_found", "Device not found");
       const device = db.getDevice(device_id);
@@ -177,10 +176,23 @@ export function createAipapMcpServer(options: {
         sinceIso = parsed;
       }
 
-      const rows = db.listEvents(device_id, since_seq ?? 0, limit ?? 100, true, sinceIso, type);
+      const pageSize = limit ?? 100;
+      const fetched = db.listEvents(device_id, since_seq ?? 0, pageSize + 1, true, sinceIso, type);
+      const hasMore = fetched.length > pageSize;
+      const rows = hasMore ? fetched.slice(0, pageSize) : fetched;
+      const nextSinceSeq = hasMore && rows.length > 0 ? rows[rows.length - 1]!.seq : null;
+
       return jsonText({
         device_id,
-        events: rows.map((r) => JSON.parse(r.payload_json)),
+        events: rows.map((r) => {
+          const sanitized = sanitizeEventForPrincipal(JSON.parse(r.payload_json), "assistant") as Record<
+            string,
+            unknown
+          >;
+          return { ...sanitized, received_at: r.received_at };
+        }),
+        has_more: hasMore,
+        next_since_seq: nextSinceSeq,
       });
     },
   );

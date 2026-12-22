@@ -41,6 +41,8 @@ docker compose -f cloud/compose.yaml -f cloud/compose.localhost.yaml --profile s
 
 To supply your own secrets instead of generating them, copy `cloud/.env.example` to `cloud/.env` and fill in `AIPAP_OWNER_TOKEN` (24+ chars) and `AIPAP_BROKER_PASSWORD`.
 
+To control the base URL emitted in `confirm_url` and gateway logs, set `AIPAP_PUBLIC_URL` (empty by default in `compose.yaml`; set to `http://127.0.0.1:${AIPAP_HTTP_PORT:-8080}` in `compose.localhost.yaml`).
+
 ## HTTP API
 
 All endpoints except `GET /health` and `GET /v1/keys/{kid}` require `Authorization: Bearer <token>`.
@@ -61,7 +63,7 @@ All endpoints except `GET /health` and `GET /v1/keys/{kid}` require `Authorizati
 | `POST /v1/grants` | Owner | Create a temporary helper (`read`/`feed`) or assistant (`read`/`feed_request`) grant (`principal_type`, `helper_id`, `device_ids`, `actions`, `expires_at`) |
 | `GET /v1/grants` | Owner | List grants (token hashes are never returned) |
 | `DELETE /v1/grants/{grantId}` | Owner | Immediately revoke a helper or assistant grant |
-| `POST /mcp` | Owner, Helper, Assistant | Stateless MCP Streamable HTTP endpoint exposing `devices_list`, `device_status`, `events_list`, and `feed_request` |
+| `POST /mcp` | Assistant only | Stateless MCP Streamable HTTP endpoint exposing `devices_list`, `device_status`, `events_list`, and `feed_request` (owner and helper tokens are rejected with `403` so the assistant cannot confirm its own requests) |
 | `GET /v1/feed-requests` | Owner, Helper (`feed`) | List pending and past assistant feed requests (code hashes are never returned) |
 | `GET /v1/feed-requests/{id}` | Owner, Helper (`feed`) | Inspect one assistant feed request |
 | `POST /v1/feed-requests/{id}/confirm` | Owner, Helper (`feed`), or one-time code | Approve a pending feed request once; publishes a single `feeder.feed` command marked `actor: assistant` |

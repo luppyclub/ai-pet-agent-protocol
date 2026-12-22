@@ -177,8 +177,9 @@ The gateway holds grants; devices do not store them.
 | --- | --- |
 | `grant_id` | Identifier sent in commands |
 | `helper_id` | Who received access |
+| `principal_type` | `helper` (default) or `assistant` |
 | `device_ids` | Only these devices are visible |
-| `actions` | `read`, `feed` |
+| `actions` | `read`, `feed` (helpers); `read`, `feed_request` (assistants — never direct `feed`) |
 | `not_before`, `expires_at` | Validity window; `expires_at` is mandatory |
 | `revoked_at` | Set when the owner revokes |
 

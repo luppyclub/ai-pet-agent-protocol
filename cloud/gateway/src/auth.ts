@@ -84,3 +84,39 @@ export function hasAction(principal: Principal, action: GrantAction): boolean {
   if (principal.role === "owner") return true;
   return principal.actions.includes(action);
 }
+
+/**
+ * §9 & SPEC §18: Strip sensitive fields from device state according to the caller's role.
+ * - Helpers: tracker.position is nulled.
+ * - Assistants: tracker.position AND scale.weight_g are nulled (weight bands are not defined in 0.2).
+ *   Feeder portions stay intact.
+ */
+export function sanitizeStateForPrincipal(state: unknown, role: Principal["role"]): unknown {
+  if (role === "owner" || !state || typeof state !== "object") return state;
+  const copy = structuredClone(state) as Record<string, unknown>;
+  if (copy.tracker && typeof copy.tracker === "object") {
+    (copy.tracker as Record<string, unknown>).position = null;
+  }
+  if (role === "assistant" && copy.scale && typeof copy.scale === "object") {
+    (copy.scale as Record<string, unknown>).weight_g = null;
+  }
+  return copy;
+}
+
+/**
+ * §9 & SPEC §18: Strip exact pet weight from events delivered to assistants.
+ * Feeder portions (feeder.dispensed / feeder.failed) stay intact.
+ */
+export function sanitizeEventForPrincipal(event: unknown, role: Principal["role"]): unknown {
+  if (role !== "assistant" || !event || typeof event !== "object") return event;
+  const copy = structuredClone(event) as Record<string, unknown>;
+  const eventType = copy.type;
+  if (
+    (eventType === "scale.reading" || eventType === "litter_box.visit") &&
+    copy.data &&
+    typeof copy.data === "object"
+  ) {
+    delete (copy.data as Record<string, unknown>).weight_g;
+  }
+  return copy;
+}
