@@ -16,4 +16,4 @@ npm run validate
 npm run check:links
 ```
 
-`npm run validate` compiles every schema and validates each operation example. `npm run check:links` checks local targets and external links in `README.md`.
+`npm run validate` compiles every schema, validates each example, and checks that the invalid device commands are refused. `npm run check:links` checks local targets and external links in `README.md`.

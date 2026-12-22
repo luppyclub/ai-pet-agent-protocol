@@ -1,0 +1,82 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/luppyclub/ai-pet-agent-protocol/main/schemas/planned/devices/reply.schema.json",
+  "title": "Planned AIPAP device command reply",
+  "description": "Message on aipap/v0/{device_id}/reply.",
+  "$comment": "Planned AIPAP extension; not implemented. See docs/DEVICES.md.",
+  "type": "object",
+  "properties": {
+    "aipap_version": {
+      "$ref": "common.schema.json#/$defs/version"
+    },
+    "device_id": {
+      "$ref": "common.schema.json#/$defs/deviceId"
+    },
+    "command_id": {
+      "$ref": "common.schema.json#/$defs/messageId"
+    },
+    "at": {
+      "$ref": "common.schema.json#/$defs/nullableTimestamp"
+    },
+    "status": {
+      "enum": ["done", "rejected", "failed"]
+    },
+    "reason": {
+      "enum": [
+        "invalid",
+        "unsupported",
+        "not_allowed",
+        "clock_unset",
+        "expired",
+        "expiry_too_far",
+        "limits_unset",
+        "fault",
+        "busy",
+        "below_step",
+        "portion_limit",
+        "daily_limit",
+        "above_ceiling",
+        "schedule_invalid",
+        "jam",
+        "motor",
+        "empty",
+        "sensor",
+        "interrupted"
+      ]
+    },
+    "dispensed_g": {
+      "description": "null when the device cannot tell",
+      "oneOf": [
+        {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 65535
+        },
+        {
+          "type": "null"
+        }
+      ]
+    }
+  },
+  "required": ["aipap_version", "device_id", "command_id", "at", "status"],
+  "additionalProperties": false,
+  "if": {
+    "type": "object",
+    "properties": {
+      "status": {
+        "const": "done"
+      }
+    },
+    "required": ["status"]
+  },
+  "then": {
+    "type": "object",
+    "properties": {
+      "reason": false
+    }
+  },
+  "else": {
+    "type": "object",
+    "required": ["reason"]
+  }
+}

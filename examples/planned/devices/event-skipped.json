@@ -1,0 +1,11 @@
+{
+  "aipap_version": "0.2",
+  "device_id": "dev_7Qm2Xk9Lp4Ra",
+  "seq": 43,
+  "occurred_at": "2026-12-22T18:00:00Z",
+  "type": "feeder.skipped",
+  "data": {
+    "entry_id": "dinner",
+    "reason": "daily_limit"
+  }
+}

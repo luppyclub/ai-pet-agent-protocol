@@ -1,0 +1,21 @@
+{
+  "event_id": "dev:dev_7Qm2Xk9Lp4Ra:42",
+  "pet_id": "01JBA7Q9K2V3N4M5P6R7S8T9V0",
+  "type": "feeding",
+  "occurred_at": "2026-12-22T09:00:06Z",
+  "duration_minutes": 0,
+  "author": {
+    "role": "device",
+    "id": "dev_7Qm2Xk9Lp4Ra",
+    "kid": "gw_example#1"
+  },
+  "payload": {
+    "observation": "food_dispensed",
+    "source": "command",
+    "amount_g": 20,
+    "measurement": "calibrated",
+    "command_id": "cmd_example_owner_01",
+    "actor_type": "owner"
+  },
+  "signature": "ed25519:EXAMPLE_NOT_A_REAL_SIGNATURE"
+}
