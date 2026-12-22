@@ -26,6 +26,7 @@ const SCHEDULE_SAME_ENTRY_EXEMPTION_MS = 22 * 3_600_000; // 22 hours (§8.2)
 const SCHEDULE_CATCHUP_MS = 15 * 60_000; // 15 minutes (§8.4)
 const SCHEDULE_MIN_GAP_MS = 3_600_000; // 1 hour between runs of one entry (§8.4)
 const CLOCK_JUMP_MS = 5_000; // a larger disagreement with the monotonic timer is a jump (§8.2)
+const AHEAD_AFTER_RESTART_MS = 3_600_000; // stored times further ahead are wrong (§8.2)
 const MESSAGE_ID_RE = /^[A-Za-z0-9_-]{8,64}$/;
 const ENTRY_ID_RE = /^[A-Za-z0-9_-]{1,32}$/;
 const TIME_RE = /^([01][0-9]|2[0-3]):[0-5][0-9]$/;
@@ -266,18 +267,19 @@ export class Feeder {
     }
     const cutoff = nowMs - ROLLING_WINDOW_MS;
     let total = 0;
+    let previous: DispenseRecord | undefined;
     for (const rec of this.data.dispense_records) {
       // §8.2: records stamped later than current time still count.
       if (rec.at_ms > cutoff) {
-        if (
-          excludeEntryOlderThan22h &&
-          rec.entry_id === excludeEntryOlderThan22h &&
-          nowMs - rec.at_ms > SCHEDULE_SAME_ENTRY_EXEMPTION_MS
-        ) {
-          continue;
-        }
         total += rec.amount_g;
+        if (excludeEntryOlderThan22h && rec.entry_id === excludeEntryOlderThan22h) {
+          if (!previous || rec.at_ms > previous.at_ms) previous = rec;
+        }
       }
+    }
+    // §8.2: only the previous run of the entry is ignored, not every run of it.
+    if (previous && nowMs - previous.at_ms > SCHEDULE_SAME_ENTRY_EXEMPTION_MS) {
+      total -= previous.amount_g;
     }
     return total;
   }
@@ -968,7 +970,8 @@ export class Feeder {
   /**
    * §8.2: Read the clock. While powered, a jump of the clock (a wrong NTP answer, a corrected
    * clock) is measured against the monotonic timer and stored times move with it, so that
-   * their age stays the same.
+   * their age stays the same. The first valid time after a restart has nothing to measure
+   * against: stored times ahead of it are replaced.
    */
   private readClock(): number {
     const wallMs = this.nowFn();
@@ -979,6 +982,8 @@ export class Feeder {
       // Keep the base on small differences, so that a slow drift adds up.
       if (Math.abs(jumpMs) <= CLOCK_JUMP_MS) return wallMs;
       this.shiftStoredTimes(jumpMs);
+    } else {
+      this.dropFutureTimes(wallMs);
     }
     this.clockBase = { wallMs, monoMs };
     return wallMs;
@@ -997,6 +1002,50 @@ export class Feeder {
   }
 
   /**
+   * §8.2, §8.4: The clock was ahead before a restart and is right now. Stored times more than
+   * an hour ahead of it would block feeding until that date.
+   */
+  private dropFutureTimes(nowMs: number): void {
+    const ahead = (ms: number) => ms - nowMs > AHEAD_AFTER_RESTART_MS;
+    let changed = false;
+
+    const newest = Math.max(...this.data.dispense_records.map((r) => r.at_ms).filter(ahead));
+    if (Number.isFinite(newest)) {
+      // A record that was over when the newest one was made stays over. The others count for
+      // another full window.
+      this.data.dispense_records = this.data.dispense_records.filter(
+        (r) => !ahead(r.at_ms) || newest - r.at_ms < ROLLING_WINDOW_MS,
+      );
+      for (const record of this.data.dispense_records) {
+        if (ahead(record.at_ms)) record.at_ms = nowMs;
+      }
+      changed = true;
+    }
+
+    for (const cached of this.data.command_cache) {
+      const holdMs = cached.hold_ms ?? 0;
+      if (cached.held_until_ms !== undefined && ahead(cached.held_until_ms - holdMs)) {
+        cached.held_until_ms = nowMs + holdMs;
+        changed = true;
+      }
+    }
+
+    let scheduleAhead = this.data.schedule_set_at_ms !== null && ahead(this.data.schedule_set_at_ms);
+    for (const [entryId, lastRunMs] of Object.entries(this.data.entry_last_run_ms)) {
+      if (ahead(lastRunMs)) {
+        delete this.data.entry_last_run_ms[entryId];
+        scheduleAhead = true;
+      }
+    }
+    if (scheduleAhead) {
+      this.data.schedule_set_at_ms = nowMs; // meals that passed today are not caught up
+      changed = true;
+    }
+
+    if (changed) this.persist();
+  }
+
+  /**
    * §4.4: A command id is kept until its `expires_at` has passed. `held_until_ms` is the same
    * lifetime counted from receipt, so that a clock jump cannot shorten it.
    */
@@ -1006,6 +1055,7 @@ export class Feeder {
       command_id: reply.command_id,
       expires_at_ms: expiresAtMs,
       held_until_ms: nowMs + holdMs,
+      hold_ms: holdMs,
       reply,
     });
   }

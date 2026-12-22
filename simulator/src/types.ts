@@ -124,6 +124,8 @@ export interface CachedCommand {
   expires_at_ms: number;
   /** Expiry as an age on the device clock; moves with clock jumps (§8.2). */
   held_until_ms?: number;
+  /** `held_until_ms` minus the time of storing. */
+  hold_ms?: number;
   reply: CommandReply;
 }
 
