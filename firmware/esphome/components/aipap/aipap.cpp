@@ -15,6 +15,10 @@ namespace esphome::aipap {
 
 static const char *const TAG = "aipap";
 static constexpr uint32_t TICK_MS = 100;
+#ifdef USE_ESP32
+// The longest the motor turns without the main loop.
+static constexpr uint64_t CUT_OFF_US = 1000000;
+#endif
 
 void AipapComponent::setup() {
   const uint32_t key = fnv1_hash("aipap");
@@ -29,6 +33,17 @@ void AipapComponent::setup() {
 #endif
   for (size_t i = 0; i < EVENT_SLOTS; i++)
     this->event_pref_[i] = global_preferences->make_preference<EventRecord>(events_key + i, true);
+
+#ifdef USE_ESP32
+  esp_timer_create_args_t timer{};
+  timer.callback = &AipapComponent::cut_motor_;
+  timer.arg = this;
+  timer.name = "aipap_cut";
+  if (esp_timer_create(&timer, &this->cut_timer_) != ESP_OK) {
+    ESP_LOGE(TAG, "No safety timer, the motor stays off");
+    this->cut_timer_ = nullptr;
+  }
+#endif
 
   this->feeder_ = std::make_unique<Feeder>(*this, this->config_);
   this->feeder_->begin();
@@ -67,6 +82,11 @@ void AipapComponent::setup() {
 }
 
 void AipapComponent::loop() {
+#ifdef USE_ESP32
+  // The loop is alive: push the cut-off back. This fails harmlessly once the timer has fired.
+  if (this->motor_on_ && !this->cut_off_)
+    esp_timer_restart(this->cut_timer_, CUT_OFF_US);
+#endif
   const uint32_t now = millis();
   if (now - this->last_tick_ < TICK_MS)
     return;
@@ -148,10 +168,34 @@ bool AipapComponent::save_event(size_t slot, const EventRecord &event) {
 }
 
 void AipapComponent::motor(bool on) {
-  if (on)
-    this->motor_->turn_on();
-  else
+  if (!on) {
     this->motor_->turn_off();
+    this->motor_on_ = false;
+#ifdef USE_ESP32
+    if (this->cut_timer_ != nullptr)
+      esp_timer_stop(this->cut_timer_);
+#endif
+    return;
+  }
+  this->cut_off_ = false;
+#ifdef USE_ESP32
+  // Armed before the motor starts. No timer, no motor: the dispense ends as interrupted.
+  if (this->cut_timer_ == nullptr || esp_timer_start_once(this->cut_timer_, CUT_OFF_US) != ESP_OK) {
+    this->cut_off_ = true;
+    return;
+  }
+#endif
+  this->motor_on_ = true;
+  this->motor_->turn_on();
 }
+
+#ifdef USE_ESP32
+void AipapComponent::cut_motor_(void *component) {
+  auto *self = static_cast<AipapComponent *>(component);
+  // Off first, then the flag: a new dispense can never be left running with the flag cleared.
+  self->motor_->turn_off();
+  self->cut_off_ = true;
+}
+#endif
 
 }  // namespace esphome::aipap

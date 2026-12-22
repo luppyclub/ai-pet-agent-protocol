@@ -135,6 +135,9 @@ class Port {
   virtual bool load_event(size_t slot, EventRecord &event) = 0;
   virtual bool save_event(size_t slot, const EventRecord &event) = 0;
   virtual void motor(bool on) = 0;
+  // True if a timer outside the main loop has stopped the motor since the last motor(true):
+  // the loop was blocked and pulses may be lost.
+  virtual bool motor_cut_off() = 0;
 };
 
 struct Config {
@@ -175,6 +178,7 @@ class Feeder {
  protected:
   bool sync_clock_(int64_t &now);
   void recover_();
+  void settle_();
   bool persist_() { return this->port_.save_state(this->state_); }
 
   uint32_t used_g_(int64_t now, const char *scheduled_entry) const;

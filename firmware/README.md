@@ -67,6 +67,12 @@ The configuration check refuses settings that break the profile: no CA certifica
 certificate verification, a `client_id` other than the `device_id`, a persistent session,
 extra MQTT topics, or a reboot when the network is away.
 
+If the program stops answering while the motor runs, as during a firmware update over Wi-Fi,
+a separate ESP32 timer stops the motor after about 1 s and the dispense is reported as
+`interrupted`. The motor can have turned for up to that second without being counted. This
+cut-off is not tested on hardware. It is why `motor_output` must be a `gpio` output on a pin
+of the ESP32 itself.
+
 Button: a short press gives one portion within the limits, holding 3 s clears a jam after
 you have removed its cause, holding 15 s erases stored data.
 

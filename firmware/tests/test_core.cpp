@@ -65,6 +65,7 @@ struct FakePort : Port {
   bool motor_on{false};
   int motor_starts{0};
   bool storage_fails{false};
+  bool cut{false};
   std::vector<uint8_t> state;
   std::map<size_t, EventRecord> events;
   std::vector<Message> messages;
@@ -103,7 +104,16 @@ struct FakePort : Port {
   void motor(bool on) override {
     if (on && !motor_on)
       motor_starts++;
+    if (on)
+      cut = false;
     motor_on = on;
+  }
+  bool motor_cut_off() override { return cut; }
+  // The main loop was blocked and the safety timer stopped the motor.
+  void block(int64_t seconds) {
+    motor_on = false;
+    cut = true;
+    elapse(seconds);
   }
 
   // Real time passes: both clocks move.
@@ -786,6 +796,67 @@ static void test_power_loss_while_dispensing() {
   drain(rebooted);
 }
 
+static int count_events(const FakePort &port, const char *type) {
+  int count = 0;
+  for (const Message &message : port.messages) {
+    if (message.topic == "event" && parse(message.payload)["type"].as<std::string>() == type)
+      count++;
+  }
+  return count;
+}
+
+static void test_motor_cut_off() {
+  // A command, noticed first by a late pulse or first by the tick.
+  for (bool pulse_first : {true, false}) {
+    FakePort port;
+    Feeder feeder(port, config());
+    feeder.begin();
+    CHECK_EQ(set_limits(port, feeder, 40, 200), "done");
+    const std::string running = command(port, "cmd_cutoff_0001", "feeder.feed", feed_params(20));
+    feeder.on_command(running);
+    feeder.on_pulse();
+    port.block(30);  // longer than the jam timeout
+    if (pulse_first)
+      feeder.on_pulse();
+    feeder.tick();
+    CHECK(!port.motor_on);
+    JsonDocument reply = last(port, "reply");
+    CHECK_EQ(reason_of(reply), "interrupted");
+    CHECK_EQ(reply["status"].as<std::string>(), "failed");
+    CHECK(reply["dispensed_g"].isNull());
+    CHECK(!feeder.state().jammed);
+    CHECK_EQ(used(feeder, port), 20u);
+    drain(feeder);
+    CHECK_EQ(count_events(port, "feeder.failed"), 1);
+    CHECK(last(port, "state")["feeder"]["fault"].isNull());
+    CHECK_EQ(send(port, feeder, running), "interrupted");
+    CHECK_EQ(port.motor_starts, 1);
+    CHECK_EQ(feed(port, feeder, 20), "done");
+  }
+
+  // A scheduled meal.
+  FakePort port;
+  port.wall = at("2026-12-22T06:00:00Z");
+  Feeder feeder(port, config());
+  feeder.begin();
+  CHECK_EQ(set_limits(port, feeder, 40, 200), "done");
+  CHECK_EQ(set_schedule(port, feeder, "UTC0", entry("breakfast", "08:00", 30)), "done");
+  port.elapse(at("2026-12-22T08:00:00Z") - port.wall);
+  feeder.tick();
+  CHECK(port.motor_on);
+  port.block(30);
+  for (int i = 0; i < 20; i++)
+    step(port, feeder, 60);
+  CHECK(!port.motor_on);
+  CHECK_EQ(port.motor_starts, 1);
+  CHECK(!feeder.state().jammed);
+  CHECK_EQ(used(feeder, port), 30u);
+  CHECK_EQ(joined(pending_events(port, feeder)), "config,config,failed");
+  drain(feeder);
+  CHECK_EQ(last(port, "event")["data"]["reason"].as<std::string>(), "interrupted");
+  CHECK(last(port, "event")["data"]["dispensed_g"].isNull());
+}
+
 static void test_storage_and_pairing() {
   FakePort port;
   Feeder feeder(port, config());
@@ -844,6 +915,7 @@ int main(int argc, char **argv) {
       {"clock correction at midnight", test_schedule_clock_correction_at_midnight},
       {"daylight saving", test_daylight_saving},
       {"jam", test_jam},
+      {"motor cut off while the loop is blocked", test_motor_cut_off},
       {"power loss while dispensing", test_power_loss_while_dispensing},
       {"storage and pairing", test_storage_and_pairing},
       {"calibration", test_calibration},

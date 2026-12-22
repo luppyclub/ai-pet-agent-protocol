@@ -265,6 +265,13 @@ void Feeder::recover_() {
   this->persist_();
 }
 
+// Called before anything that looks at the dispense in progress.
+void Feeder::settle_() {
+  this->recover_();
+  if (this->state_.inflight.active && this->port_.motor_cut_off())
+    this->finish_dispense_(Reason::INTERRUPTED);
+}
+
 // Real elapsed time must not depend on the wall clock. While powered, a jump of the wall clock
 // (wrong NTP, a corrected RTC) is measured against the monotonic timer and every stored time
 // moves with it, so ages stay the same.
@@ -385,10 +392,14 @@ void Feeder::finish_dispense_(Reason failure) {
     event.type = EventType::DISPENSED;
     event.amount_g = flight.amount_g;
   } else {
-    this->state_.jammed = true;
     event.type = EventType::FAILED;
     event.reason = failure;
-    event.amount_g = static_cast<int32_t>(dispensed);
+    if (failure == Reason::INTERRUPTED) {
+      event.amount_g = -1;  // pulses were lost; nothing is jammed
+    } else {
+      this->state_.jammed = true;
+      event.amount_g = static_cast<int32_t>(dispensed);
+    }
   }
 
   CommandSlot *slot = flight.command_id[0] != '\0' ? this->find_command_(flight.command_id) : nullptr;
@@ -408,6 +419,7 @@ void Feeder::finish_dispense_(Reason failure) {
 }
 
 void Feeder::on_pulse() {
+  this->settle_();
   if (!this->dispensing())
     return;
   this->pulses_++;
@@ -461,7 +473,7 @@ void Feeder::run_schedule_(int64_t now) {
 }
 
 void Feeder::tick() {
-  this->recover_();
+  this->settle_();
   if (this->dispensing() && this->port_.mono_ms() - this->last_pulse_ms_ >= this->config_.pulse_timeout_ms)
     this->finish_dispense_(Reason::JAM);
   int64_t now;
@@ -516,7 +528,7 @@ void Feeder::publish_reply_(const CommandSlot &slot) {
 }
 
 void Feeder::on_command(const std::string &payload) {
-  this->recover_();
+  this->settle_();
   // 1. Ignore what cannot be answered.
   if (payload.size() > MAX_PAYLOAD)
     return;
@@ -685,7 +697,7 @@ void Feeder::on_command(const std::string &payload) {
 }
 
 bool Feeder::button_feed() {
-  this->recover_();
+  this->settle_();
   int64_t now;
   uint16_t rounded = 0;
   if (!this->sync_clock_(now) || !this->state_.limits_set)
@@ -823,7 +835,7 @@ void Feeder::on_event_ack(const std::string &payload) {
 }
 
 void Feeder::on_connected() {
-  this->recover_();
+  this->settle_();
   this->connected_ = true;
   this->event_sent_ = false;
   this->publish_description_();

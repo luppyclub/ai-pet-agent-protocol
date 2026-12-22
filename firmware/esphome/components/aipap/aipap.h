@@ -2,6 +2,7 @@
 
 // ESPHome side of the feeder: flash, clock, MQTT, motor, and sensors. The rules are in core.cpp.
 
+#include <atomic>
 #include <memory>
 #include <string>
 
@@ -11,6 +12,9 @@
 #include "esphome/components/time/real_time_clock.h"
 #include "esphome/core/component.h"
 #include "esphome/core/preferences.h"
+#ifdef USE_ESP32
+#include <esp_timer.h>
+#endif
 
 namespace esphome::aipap {
 
@@ -62,8 +66,16 @@ class AipapComponent : public Component, public Port {
   bool load_event(size_t slot, EventRecord &event) override;
   bool save_event(size_t slot, const EventRecord &event) override;
   void motor(bool on) override;
+  bool motor_cut_off() override { return this->cut_off_; }
 
  protected:
+#ifdef USE_ESP32
+  // Runs in the esp_timer task when the main loop stopped pushing the timer back.
+  static void cut_motor_(void *component);
+  esp_timer_handle_t cut_timer_{nullptr};
+#endif
+  std::atomic<bool> cut_off_{false};
+  bool motor_on_{false};
   std::string topic_(const char *suffix) const { return "aipap/v0/" + this->config_.device_id + "/" + suffix; }
 
   Config config_;

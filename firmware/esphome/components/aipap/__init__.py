@@ -3,6 +3,7 @@
 import re
 
 import esphome.codegen as cg
+from esphome import pins
 from esphome.components import binary_sensor, output, time as time_
 import esphome.config_validation as cv
 from esphome.const import CONF_ID, CONF_MODEL, CONF_TIME_ID
@@ -79,8 +80,27 @@ CONFIG_SCHEMA = cv.All(
             ): cv.positive_time_period_milliseconds,
         }
     ).extend(cv.COMPONENT_SCHEMA),
+    cv.only_on(["esp32", "host"]),
     _ceiling,
 )
+
+
+def _check_motor_output(config, full):
+    """The safety timer switches the motor outside the main loop, so no bus may be needed."""
+    motor = config[CONF_MOTOR_OUTPUT]
+    for block in full.get("output", []):
+        if block[CONF_ID] != motor:
+            continue
+        pin = block.get("pin", {})
+        if (
+            block["platform"] == "gpio"
+            and "power_supply" not in block
+            and not any(k in pin for k in pins.PIN_SCHEMA_REGISTRY if k != "esp32")
+        ):
+            return
+    raise cv.Invalid(
+        "motor_output must be a gpio output on a pin of the ESP32, without power_supply"
+    )
 
 
 def _final_validate(config):
@@ -89,6 +109,7 @@ def _final_validate(config):
         # ESPHome has no MQTT client on host: the logic runs there without a broker.
         return config
     full = fv.full_config.get()
+    _check_motor_output(config, full)
     mqtt = full.get("mqtt")
     if mqtt is None:
         raise cv.Invalid("aipap needs the mqtt component")

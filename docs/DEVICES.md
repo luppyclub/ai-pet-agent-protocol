@@ -246,6 +246,8 @@ An entry is `entry_id`, a local `time` (`HH:MM`), and `amount_g`; it repeats eve
 
 If a dispense does not finish (jam, motor, empty hopper, sensor), the device stops the motor, sets `fault` where the cause persists, emits `feeder.failed`, and sends a `failed` reply for a command. It does not retry by itself, and a failed schedule entry counts as run for that date.
 
+The motor MUST stop within a bounded time even if the main program is blocked, for example by a firmware update. A device that had to stop it this way no longer knows how much came out: it ends the dispense as interrupted, emits `feeder.failed` with `reason: "interrupted"` and `dispensed_g: null`, sends a `failed` reply for a command, does not set `fault`, and does not run that command or entry again. The requested amount stays counted.
+
 If power is lost while the motor runs, after restart the device does not run that command or entry again. It emits `feeder.failed` with `reason: "interrupted"` and `dispensed_g: null`, and stores a `failed` reply for the command.
 
 ### 8.6 Examples
