@@ -18,8 +18,10 @@ import { GatewayDatabase } from "../db.js";
 import { GatewayMqtt, formatUtcTimestamp } from "../mqtt.js";
 import {
   BRIDGED_CONFORMANCE_LABEL,
+  PETLIBRO_OFFLINE_AFTER_MS,
   PetlibroBridge,
   derivePetlibroDeviceId,
+  startPetlibroBridge,
 } from "../petlibro-bridge.js";
 import { loadDeviceSchemas } from "../schemas.js";
 import { createGatewayServer } from "../server.js";
@@ -656,6 +658,231 @@ describe("Petlibro read-only local MQTT bridge (not tested on real hardware)", (
       assert.equal(data.amount_g, 30);
       assert.equal(data.measurement, "calibrated");
       assert.equal(data.conformance, BRIDGED_CONFORMANCE_LABEL);
+    } finally {
+      await new Promise<void>((resolve) => pubClient.end(false, {}, () => resolve()));
+      await bridge.close();
+      db.close();
+      await new Promise<void>((resolve) => petlibroAedes.close(() => resolve()));
+      await new Promise<void>((resolve) => petlibroBrokerServer.close(() => resolve()));
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("does not block startup when Petlibro broker is unreachable and ingests events once it comes up", async () => {
+    const tempDir = mkdtempSync(path.join(tmpdir(), "aipap-petlibro-late-"));
+    const certs = generateTestCerts(tempDir);
+    const fixedNowMs = Date.parse("2026-12-22T12:00:00Z");
+
+    // Reserve an unused port for the Petlibro broker (initially down).
+    const probeServer = createTcpServer();
+    await new Promise<void>((resolve) => probeServer.listen(0, "127.0.0.1", resolve));
+    const petlibroPort = (probeServer.address() as AddressInfo).port;
+    await new Promise<void>((resolve) => probeServer.close(() => resolve()));
+    const petlibroBrokerUrl = `mqtt://127.0.0.1:${petlibroPort}`;
+
+    // Start native AIPAP TLS broker + gateway HTTP server.
+    const aipapAedes = createTestAedes();
+    const aipapBrokerServer = createTlsServer(
+      { cert: certs.serverCert, key: certs.serverKey, minVersion: "TLSv1.2" },
+      (socket) => aipapAedes.handle(socket),
+    );
+    await new Promise<void>((resolve) => aipapBrokerServer.listen(0, "127.0.0.1", resolve));
+    const aipapBrokerUrl = `mqtts://127.0.0.1:${(aipapBrokerServer.address() as AddressInfo).port}`;
+
+    const schemas = loadDeviceSchemas(SCHEMAS_DIR);
+    const signingKey = loadOrCreateSigningKey(path.join(tempDir, "ed25519.pem"), "gw_test#1");
+    const db = new GatewayDatabase(path.join(tempDir, "gateway.sqlite"));
+    const gwMqtt = new GatewayMqtt({
+      brokerUrl: aipapBrokerUrl,
+      username: "gateway",
+      password: randomSecret(24),
+      caCert: certs.caCert,
+      db,
+      schemas,
+      signingKey,
+      brokerAdmin: { async provisionDevice() {}, async revokeDevice() {} },
+      useMosquittoDynsec: false,
+      now: () => fixedNowMs,
+    });
+    await gwMqtt.waitUntilReady();
+
+    let unreachableCalled = false;
+    let connectedCalled = false;
+    const bridge = startPetlibroBridge(
+      {
+        brokerUrl: petlibroBrokerUrl,
+        db,
+        connectTimeoutMs: 150,
+        now: () => fixedNowMs,
+      },
+      {
+        onUnreachable: () => {
+          unreachableCalled = true;
+        },
+        onConnected: () => {
+          connectedCalled = true;
+        },
+      },
+    );
+
+    const auth = new Authenticator(randomSecret(32), "usr_owner_test", db, () => fixedNowMs);
+    const server = createGatewayServer({
+      db,
+      mqtt: gwMqtt,
+      auth,
+      schemas,
+      signingKey,
+      publicBrokerUrl: aipapBrokerUrl,
+      caCertPem: certs.caCert.toString("utf8"),
+      ownerId: "usr_owner_test",
+      now: () => fixedNowMs,
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+    let petlibroAedes: TestAedes | null = null;
+    let petlibroBrokerServer: ReturnType<typeof createTcpServer> | null = null;
+    let pubClient: mqtt.MqttClient | null = null;
+
+    try {
+      // Gateway responds immediately even while Petlibro broker is down.
+      const health = await httpJson(baseUrl, "GET", "/health");
+      assert.equal(health.status, 200);
+      assert.equal(health.data.status, "ok");
+
+      // Wait for initial connect timeout callback (no unhandled rejection).
+      await waitFor(() => unreachableCalled, 2000);
+      assert.equal(connectedCalled, false);
+
+      // Now bring the Petlibro broker up on the same port.
+      petlibroAedes = createTestAedes();
+      petlibroBrokerServer = createTcpServer((socket) => petlibroAedes!.handle(socket));
+      await new Promise<void>((resolve) => petlibroBrokerServer!.listen(petlibroPort, "127.0.0.1", resolve));
+
+      // Bridge reconnects and subscribes automatically on late first connect.
+      await waitFor(() => connectedCalled, 6000);
+
+      pubClient = mqtt.connect(petlibroBrokerUrl, { clientId: "late-feeder", protocolVersion: 4 });
+      await new Promise<void>((resolve, reject) => {
+        pubClient!.once("connect", () => resolve());
+        pubClient!.once("error", reject);
+      });
+      await new Promise<void>((resolve, reject) => {
+        pubClient!.publish(
+          "dl/PLAF103/AF01LATE00001/device/event/post",
+          JSON.stringify({
+            cmd: "GRAIN_OUTPUT_EVENT",
+            msgId: "late_feed_001",
+            execStep: "GRAIN_END",
+            finished: true,
+            actualGrainNum: 1,
+            type: 1,
+            planId: 7,
+            ts: fixedNowMs,
+          }),
+          { qos: 1 },
+          (err) => (err ? reject(err) : resolve()),
+        );
+      });
+
+      const deviceId = derivePetlibroDeviceId("PLAF103", "AF01LATE00001");
+      const events = await waitFor(() => {
+        const list = db.listEvents(deviceId);
+        return list.length > 0 ? list : false;
+      });
+      assert.equal(events.length, 1);
+      assert.equal(events[0]!.type, "feeder.dispensed");
+    } finally {
+      if (pubClient) await new Promise<void>((resolve) => pubClient!.end(false, {}, () => resolve()));
+      await bridge.close();
+      server.close();
+      await gwMqtt.close();
+      db.close();
+      if (petlibroAedes) await new Promise<void>((resolve) => petlibroAedes!.close(() => resolve()));
+      if (petlibroBrokerServer) await new Promise<void>((resolve) => petlibroBrokerServer!.close(() => resolve()));
+      await new Promise<void>((resolve) => aipapAedes.close(() => resolve()));
+      await new Promise<void>((resolve) => aipapBrokerServer.close(() => resolve()));
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("marks silent bridged devices offline after 5 min (and on restart) without touching native devices", async () => {
+    const tempDir = mkdtempSync(path.join(tmpdir(), "aipap-petlibro-watchdog-"));
+    const dbPath = path.join(tempDir, "gateway.sqlite");
+    let nowMs = Date.parse("2026-12-22T12:00:00Z");
+
+    const petlibroAedes = createTestAedes();
+    const petlibroBrokerServer = createTcpServer((socket) => petlibroAedes.handle(socket));
+    await new Promise<void>((resolve) => petlibroBrokerServer.listen(0, "127.0.0.1", resolve));
+    const petlibroBrokerUrl = `mqtt://127.0.0.1:${(petlibroBrokerServer.address() as AddressInfo).port}`;
+
+    let db = new GatewayDatabase(dbPath);
+    // Native conformant device (bridge_source = null) must never be touched by the bridge watchdog.
+    db.createDevice("dev_native_0001", "Native Feeder", formatUtcTimestamp(nowMs));
+    db.updateAvailability("dev_native_0001", "online", formatUtcTimestamp(nowMs));
+
+    let bridge = new PetlibroBridge({
+      brokerUrl: petlibroBrokerUrl,
+      db,
+      offlineAfterMs: PETLIBRO_OFFLINE_AFTER_MS,
+      watchdogIntervalMs: 30,
+      now: () => nowMs,
+    });
+    await bridge.waitUntilReady();
+
+    const pubClient = mqtt.connect(petlibroBrokerUrl, { clientId: "wd-feeder", protocolVersion: 4 });
+    await new Promise<void>((resolve, reject) => {
+      pubClient.once("connect", () => resolve());
+      pubClient.once("error", reject);
+    });
+    const sendHeartbeat = () =>
+      new Promise<void>((resolve, reject) => {
+        pubClient.publish(
+          "dl/PLAF103/AF01WATCH0001/device/heart/post",
+          JSON.stringify({ cmd: "HEARTBEAT", count: 1, rssi: -50, wifiType: 1, ts: nowMs }),
+          { qos: 1 },
+          (err) => (err ? reject(err) : resolve()),
+        );
+      });
+
+    const bridgedId = derivePetlibroDeviceId("PLAF103", "AF01WATCH0001");
+
+    try {
+      // Heartbeat marks bridged device online.
+      await sendHeartbeat();
+      await waitFor(() => db.getDevice(bridgedId)?.availability === "online");
+
+      // Assigning pets while silent does not reset the watchdog timestamp (uses last_seen_at).
+      nowMs += 4 * 60 * 1000;
+      db.setDevicePets(bridgedId, ["pet_milo"], formatUtcTimestamp(nowMs));
+      assert.equal(db.getDevice(bridgedId)?.availability, "online");
+
+      // Reaching 5 minutes of silence flips bridged device offline; native device stays online.
+      nowMs += 60 * 1000;
+      await waitFor(() => db.getDevice(bridgedId)?.availability === "offline", 2000);
+      assert.equal(db.getDevice("dev_native_0001")?.availability, "online");
+
+      // Next heartbeat brings bridged device back online.
+      await sendHeartbeat();
+      await waitFor(() => db.getDevice(bridgedId)?.availability === "online");
+
+      // Simulate restart while feeder stays silent beyond 5 minutes and DB still says online.
+      await bridge.close();
+      db.close();
+      nowMs += PETLIBRO_OFFLINE_AFTER_MS + 1000;
+      db = new GatewayDatabase(dbPath);
+      assert.equal(db.getDevice(bridgedId)?.availability, "online");
+      bridge = new PetlibroBridge({
+        brokerUrl: petlibroBrokerUrl,
+        db,
+        offlineAfterMs: PETLIBRO_OFFLINE_AFTER_MS,
+        watchdogIntervalMs: 30,
+        now: () => nowMs,
+      });
+      await bridge.waitUntilReady();
+
+      assert.equal(db.getDevice(bridgedId)?.availability, "offline");
+      assert.equal(db.getDevice("dev_native_0001")?.availability, "online");
     } finally {
       await new Promise<void>((resolve) => pubClient.end(false, {}, () => resolve()));
       await bridge.close();

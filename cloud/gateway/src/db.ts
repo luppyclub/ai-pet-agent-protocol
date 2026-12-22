@@ -11,6 +11,7 @@ export interface DeviceRow {
   state_json: string | null;
   pet_ids_json: string;
   bridge_source: string | null;
+  last_seen_at: string | null;
   created_at: string;
   updated_at: string;
   unpaired_at: string | null;
@@ -117,6 +118,7 @@ export class GatewayDatabase {
         state_json TEXT,
         pet_ids_json TEXT NOT NULL DEFAULT '[]',
         bridge_source TEXT,
+        last_seen_at TEXT,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL,
         unpaired_at TEXT
@@ -204,10 +206,13 @@ export class GatewayDatabase {
       this.db.exec("ALTER TABLE grants ADD COLUMN principal_type TEXT NOT NULL DEFAULT 'helper';");
     }
 
-    // Upgrade existing devices tables created before bridge_source was added.
+    // Upgrade existing devices tables created before bridge_source / last_seen_at were added.
     const deviceCols = this.db.prepare("PRAGMA table_info(devices)").all() as Array<{ name: string }>;
     if (!deviceCols.some((c) => c.name === "bridge_source")) {
       this.db.exec("ALTER TABLE devices ADD COLUMN bridge_source TEXT;");
+    }
+    if (!deviceCols.some((c) => c.name === "last_seen_at")) {
+      this.db.exec("ALTER TABLE devices ADD COLUMN last_seen_at TEXT;");
     }
   }
 
@@ -282,6 +287,37 @@ export class GatewayDatabase {
     this.db
       .prepare(`UPDATE devices SET availability = ?, updated_at = ? WHERE device_id = ? AND unpaired_at IS NULL`)
       .run(status, nowIso, deviceId);
+  }
+
+  /**
+   * Records a bridged device as online and refreshes its message watchdog timestamp.
+   */
+  markBridgedDeviceSeen(deviceId: string, nowIso: string): void {
+    this.db
+      .prepare(
+        `UPDATE devices
+         SET availability = 'online', last_seen_at = ?, updated_at = ?
+         WHERE device_id = ? AND bridge_source IS NOT NULL AND unpaired_at IS NULL`,
+      )
+      .run(nowIso, nowIso, deviceId);
+  }
+
+  /**
+   * Marks silent bridged devices offline once their last observed message is at or
+   * before cutoffIso. Only affects devices matching bridgeSource.
+   */
+  markStaleBridgedDevicesOffline(bridgeSource: string, cutoffIso: string, nowIso: string): number {
+    const res = this.db
+      .prepare(
+        `UPDATE devices
+         SET availability = 'offline', updated_at = ?
+         WHERE bridge_source = ?
+           AND unpaired_at IS NULL
+           AND availability = 'online'
+           AND COALESCE(last_seen_at, updated_at) <= ?`,
+      )
+      .run(nowIso, bridgeSource, cutoffIso);
+    return Number(res.changes);
   }
 
   updateDescription(deviceId: string, descriptionJson: string, nowIso: string): void {

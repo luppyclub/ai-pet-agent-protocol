@@ -111,7 +111,7 @@ npm --prefix cloud/gateway ci && npm --prefix cloud/gateway run build && npm --p
 
 ## Optional Petlibro local bridge (read-only, bridged, not conformant)
 
-Feeders already pointed at a local MQTT broker with [petlibro-local](https://github.com/smcneece/petlibro-local) (MIT) can be exposed passively in the gateway by setting `AIPAP_PETLIBRO_BROKER_URL` (for example `mqtt://127.0.0.1:1883` on a trusted local network). The bridge is disabled by default.
+Feeders already pointed at a local MQTT broker with [petlibro-local](https://github.com/smcneece/petlibro-local) (MIT) can be exposed passively in the gateway by setting `AIPAP_PETLIBRO_BROKER_URL` (for example `mqtt://<broker-lan-ip>:1883` on a trusted local network; avoid `127.0.0.1` under Compose because it points to the gateway container itself). The bridge is disabled by default.
 
 - **Read-only.** Subscribes only to documented `heart/post` and `event/post` topics for `PLAF103`, `PLAF301`, `PLAF108`, and `PLAF203`. Never publishes to the vendor broker.
 - **Marked `bridged, not conformant`.** Plaintext MQTT (port 1883) and vendor firmware do not meet the mandatory rules in [`docs/DEVICES.md`](../docs/DEVICES.md) §5 and §13. All commands (`POST /v1/devices/{id}/commands`, MCP `feed_request`, and feed request confirmations) are rejected with `not_allowed`.

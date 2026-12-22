@@ -5,6 +5,10 @@ import { formatUtcTimestamp } from "./mqtt.js";
 
 export const PETLIBRO_BRIDGE_SOURCE = "petlibro-local";
 export const BRIDGED_CONFORMANCE_LABEL = "bridged, not conformant";
+/** Petlibro heartbeats arrive every 90-100 s; matches petlibro-local's 300 s watchdog. */
+export const PETLIBRO_OFFLINE_AFTER_MS = 5 * 60 * 1000;
+const DEFAULT_CONNECT_TIMEOUT_MS = 20_000;
+const DEFAULT_WATCHDOG_INTERVAL_MS = 30_000;
 
 /**
  * Dry-grain feeder MQTT models documented in smcneece/petlibro-local (MIT)
@@ -112,7 +116,46 @@ export interface PetlibroBridgeOptions {
    * inventing gram weights (events still carry `portions: actualGrainNum`).
    */
   gramsPerPortion?: number | null;
+  /** Initial connect timeout for waitUntilReady() (default 20 s). */
+  connectTimeoutMs?: number;
+  /** Mark a bridged device offline after this much silence (default 5 min). */
+  offlineAfterMs?: number;
+  /** Watchdog sweep interval (default 30 s, capped relative to offlineAfterMs). */
+  watchdogIntervalMs?: number;
+  /** Called on every successful broker connect and subscription (including late first connect). */
+  onConnected?: () => void;
   now?: () => number;
+}
+
+export interface StartPetlibroBridgeCallbacks {
+  onConnected?: () => void;
+  onUnreachable?: () => void;
+}
+
+/**
+ * Starts the optional read-only Petlibro bridge without blocking gateway startup.
+ * Never throws or leaves an unhandled rejection when the local broker is down;
+ * the underlying MQTT client keeps reconnecting and subscribes once reachable.
+ */
+export function startPetlibroBridge(
+  options: PetlibroBridgeOptions,
+  callbacks: StartPetlibroBridgeCallbacks = {},
+): PetlibroBridge {
+  let announcedConnected = false;
+  const bridge = new PetlibroBridge({
+    ...options,
+    onConnected: () => {
+      options.onConnected?.();
+      if (!announcedConnected) {
+        announcedConnected = true;
+        callbacks.onConnected?.();
+      }
+    },
+  });
+  bridge.waitUntilReady().catch(() => {
+    callbacks.onUnreachable?.();
+  });
+  return bridge;
 }
 
 /**
@@ -127,7 +170,11 @@ export class PetlibroBridge {
   private readonly db: GatewayDatabase;
   private readonly allowedSerials: Set<string> | null;
   private readonly gramsPerPortion: number | null;
+  private readonly offlineAfterMs: number;
   private readonly nowFn: () => number;
+  private readonly watchdogTimer: ReturnType<typeof setInterval>;
+  private readyTimer: ReturnType<typeof setTimeout> | null = null;
+  private closed = false;
   private connected = false;
   private readyPromise: Promise<void>;
 
@@ -149,7 +196,18 @@ export class PetlibroBridge {
         ? new Set(options.allowedSerials)
         : null;
     this.gramsPerPortion = options.gramsPerPortion ?? null;
+    this.offlineAfterMs = options.offlineAfterMs ?? PETLIBRO_OFFLINE_AFTER_MS;
     this.nowFn = options.now ?? (() => Date.now());
+
+    // Immediately mark any bridged devices that went stale while the gateway was down.
+    this.sweepOfflineDevices();
+    const watchdogIntervalMs =
+      options.watchdogIntervalMs ??
+      Math.min(DEFAULT_WATCHDOG_INTERVAL_MS, Math.max(10, Math.floor(this.offlineAfterMs / 4)));
+    this.watchdogTimer = setInterval(() => {
+      this.sweepOfflineDevices();
+    }, watchdogIntervalMs);
+    this.watchdogTimer.unref();
 
     const connectOptions: IClientOptions = {
       protocolVersion: 4, // MQTT 3.1.1
@@ -179,26 +237,57 @@ export class PetlibroBridge {
       `dl/${model}/+/device/event/post`,
     ]);
 
+    const connectTimeoutMs = options.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
     this.readyPromise = new Promise<void>((resolve, reject) => {
       let settled = false;
-      const timer = setTimeout(() => {
+      this.readyTimer = setTimeout(() => {
+        this.readyTimer = null;
         if (!settled) {
           settled = true;
           reject(new Error("Timed out connecting Petlibro bridge to local MQTT broker"));
         }
-      }, 20_000);
+      }, connectTimeoutMs);
+      this.readyTimer.unref();
 
       this.client.on("connect", () => {
+        if (this.closed) return;
         this.connected = true;
+        // Always subscribe on every connect (including late first connect and reconnects).
         this.client.subscribe(topics, { qos: 1 }, (err) => {
-          if (settled) return;
-          settled = true;
-          clearTimeout(timer);
-          if (err) reject(err);
-          else resolve();
+          if (err) {
+            if (!settled) {
+              settled = true;
+              if (this.readyTimer) {
+                clearTimeout(this.readyTimer);
+                this.readyTimer = null;
+              }
+              reject(err);
+            }
+            return;
+          }
+          options.onConnected?.();
+          if (!settled) {
+            settled = true;
+            if (this.readyTimer) {
+              clearTimeout(this.readyTimer);
+              this.readyTimer = null;
+            }
+            resolve();
+          }
         });
       });
     });
+  }
+
+  /**
+   * Marks silent bridged devices offline after offlineAfterMs without messages.
+   * Only touches devices owned by this bridge (bridge_source = 'petlibro-local').
+   */
+  sweepOfflineDevices(): number {
+    const nowMs = this.nowFn();
+    const cutoffIso = formatUtcTimestamp(nowMs - this.offlineAfterMs);
+    const nowIso = formatUtcTimestamp(nowMs);
+    return this.db.markStaleBridgedDevicesOffline(PETLIBRO_BRIDGE_SOURCE, cutoffIso, nowIso);
   }
 
   get isConnected(): boolean {
@@ -274,7 +363,7 @@ export class PetlibroBridge {
     }
 
     if (channel === "heart" && cmd === "HEARTBEAT") {
-      this.db.updateAvailability(deviceId, "online", nowIso);
+      this.db.markBridgedDeviceSeen(deviceId, nowIso);
       const { at, clock } = parseDeviceClock(msg.ts, nowMs);
       const prevFood = this.readFoodState(existingState);
       this.db.updateState(
@@ -288,7 +377,7 @@ export class PetlibroBridge {
     if (channel !== "event") return;
 
     if (cmd === "DEVICE_START_EVENT") {
-      this.db.updateAvailability(deviceId, "online", nowIso);
+      this.db.markBridgedDeviceSeen(deviceId, nowIso);
       const fwVersion =
         typeof msg.softwareVersion === "string" && msg.softwareVersion.trim().length > 0
           ? msg.softwareVersion.trim().slice(0, 32)
@@ -321,7 +410,7 @@ export class PetlibroBridge {
     }
 
     if (cmd === "ATTR_PUSH_EVENT") {
-      this.db.updateAvailability(deviceId, "online", nowIso);
+      this.db.markBridgedDeviceSeen(deviceId, nowIso);
       const prevFood = this.readFoodState(existingState);
       const nextFood =
         typeof msg.surplusGrain === "boolean"
@@ -373,7 +462,7 @@ export class PetlibroBridge {
     }
 
     if (cmd === "GRAIN_OUTPUT_EVENT") {
-      this.db.updateAvailability(deviceId, "online", nowIso);
+      this.db.markBridgedDeviceSeen(deviceId, nowIso);
       // Per petlibro-local docs/mqtt-protocol.md: only finished with positive actualGrainNum
       // represents a completed dispense.
       if (msg.finished !== true) return;
@@ -447,8 +536,14 @@ export class PetlibroBridge {
   }
 
   async close(): Promise<void> {
+    this.closed = true;
+    clearInterval(this.watchdogTimer);
+    if (this.readyTimer) {
+      clearTimeout(this.readyTimer);
+      this.readyTimer = null;
+    }
     await new Promise<void>((resolve) => {
-      this.client.end(false, {}, () => resolve());
+      this.client.end(true, {}, () => resolve());
     });
   }
 }

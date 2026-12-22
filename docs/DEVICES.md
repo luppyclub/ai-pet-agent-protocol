@@ -326,6 +326,7 @@ Such a device is **bridged, not conformant** and MUST be marked with `conformanc
 - **Read-only.** Feed and configuration commands (`POST /v1/devices/{id}/commands`, MCP `feed_request`, and `feed_requests/{id}/confirm`) are rejected with `not_allowed`. The bridge never publishes to vendor `sub` topics.
 - **No device-authenticated care events.** Because the feeder is not authenticated with a per-device key over TLS, the gateway does not sign `care_events` for bridged events (see [§10](#10-care-event-log)).
 - **Deduplication.** Completed `GRAIN_OUTPUT_EVENT` messages (`finished: true`, `actualGrainNum > 0`) are stored once in the gateway event log using a persistent deduplication key (`msgId` when present). Messages carrying `linkId` are ignored.
+- **Availability watchdog.** A bridged device is marked `offline` after 5 minutes without messages (including after a gateway restart), matching `petlibro-local`'s 300 s watchdog.
 
 No `petkit-local` (GPL-3.0) code is used or copied.
 
