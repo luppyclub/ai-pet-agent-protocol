@@ -1,0 +1,9 @@
+# Optional overlay to expose the gateway HTTP API and MQTT broker on localhost only.
+# Usage: docker compose -f cloud/compose.yaml -f cloud/compose.localhost.yaml up -d --build
+services:
+  gateway:
+    ports:
+      - "127.0.0.1:${AIPAP_HTTP_PORT:-8080}:8080"
+  mosquitto:
+    ports:
+      - "127.0.0.1:${AIPAP_MQTT_PORT:-8883}:8883"

@@ -1,0 +1,5 @@
+FROM eclipse-mosquitto:2.0
+RUN apk add --no-cache openssl
+COPY cloud/mosquitto/init.sh /usr/local/bin/aipap-init.sh
+RUN chmod +x /usr/local/bin/aipap-init.sh
+ENTRYPOINT ["/usr/local/bin/aipap-init.sh"]
