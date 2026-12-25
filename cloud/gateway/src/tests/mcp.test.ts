@@ -513,7 +513,47 @@ describe("MCP server and human-confirmed feed requests", () => {
         body: new URLSearchParams({ token: ownerToken, action: "confirm" }),
       });
       assert.equal(formRes.status, 200);
+      assert.match(await formRes.text(), /The device dispensed 10 g\./);
       await waitFor(() => feeder1.getState().feeder.used_g === 30);
+
+      // The page reports the device's answer, not only that the command was sent.
+      const confirmForm = (id: string) =>
+        fetch(`${baseUrl}/confirm/${id}`, {
+          method: "POST",
+          headers: { "content-type": "application/x-www-form-urlencoded" },
+          body: new URLSearchParams({ token: ownerToken, action: "confirm" }),
+        }).then((r) => r.text());
+      const overLimit = parseToolJson(
+        await assistantClient.callTool({ name: "feed_request", arguments: { device_id: dev1Id, amount_g: 100 } }),
+      );
+      assert.match(await confirmForm(overLimit.request_id as string), /refused the command \(portion_limit\)/);
+      assert.equal(feeder1.getState().feeder.used_g, 30);
+
+      // dev2 has no device connected: the test stands in for its reply, then leaves one command unanswered.
+      const requestForDev2 = (requestId: string) => {
+        db.createFeedRequest({
+          request_id: requestId,
+          device_id: dev2Id,
+          amount_g: 10,
+          reason: null,
+          assistant_id: "agt_helper_01",
+          grant_id: null,
+          confirm_code_hash: "unused",
+          created_at: formatUtcTimestamp(serverTimeMs),
+          expires_at: formatUtcTimestamp(serverTimeMs + 300_000),
+        });
+        return confirmForm(requestId);
+      };
+      const failedPage = requestForDev2("freq_failed_0001");
+      const failedCmdId = await waitFor(() => db.getFeedRequest("freq_failed_0001")?.command_id ?? undefined);
+      db.saveCommandReply(
+        dev2Id,
+        failedCmdId,
+        JSON.stringify({ status: "failed", reason: "jam" }),
+        formatUtcTimestamp(serverTimeMs),
+      );
+      assert.match(await failedPage, /did not finish \(jam\)/);
+      assert.match(await requestForDev2("freq_silent_0001"), /has not replied yet\. The outcome is unknown/);
 
       const formReplay = await fetch(`${baseUrl}/confirm/${req2Id}`, {
         method: "POST",

@@ -20,6 +20,8 @@ const DEFAULT_FEED_REQUEST_TTL_S = 300;
 const MIN_FEED_REQUEST_TTL_S = 30;
 const MAX_FEED_REQUEST_TTL_S = 600;
 const MAX_FEED_AMOUNT_G = 10_000;
+const FEEDER_STATE_NOTE =
+  "For feeders, state.feeder.used_g is the grams counted against limits.daily_max_g in the last 24 hours (a rolling window, not since midnight). Only the owner can set limits, outside these tools.";
 
 export interface FeedRequestCreatedNotice {
   request_id: string;
@@ -113,7 +115,7 @@ export function createAipapMcpServer(options: {
     "devices_list",
     {
       title: "List pet devices",
-      description: "List pet devices accessible to this token (read-only; location fields are omitted).",
+      description: `List pet devices accessible to this token (read-only; location fields are omitted). ${FEEDER_STATE_NOTE}`,
       inputSchema: {},
       annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
     },
@@ -131,7 +133,7 @@ export function createAipapMcpServer(options: {
     "device_status",
     {
       title: "Get pet device status",
-      description: "Return description, latest state, and availability for one device (location fields are omitted).",
+      description: `Return description, latest state, and availability for one device (location fields are omitted). ${FEEDER_STATE_NOTE}`,
       inputSchema: {
         device_id: z.string().regex(MESSAGE_ID_RE).describe("Opaque device identifier"),
       },
@@ -210,7 +212,7 @@ export function createAipapMcpServer(options: {
     {
       title: "Request a feed (requires human confirmation)",
       description:
-        "Create a pending feeding request. This does NOT dispense food or change limits/schedule/access. A human must confirm it via the gateway page or one-time code before any command is sent.",
+        "Create a pending feeding request. This does NOT dispense food or change limits/schedule/access. A human must confirm it via the gateway page or one-time code before any command is sent. The device still refuses an amount above its limits after confirmation, so check them with device_status first.",
       inputSchema: {
         device_id: z.string().regex(MESSAGE_ID_RE).describe("Opaque feeder device identifier"),
         amount_g: z
@@ -297,7 +299,7 @@ export function createAipapMcpServer(options: {
         expires_at: expiresAt,
         confirm_url: confirmUrl,
         message:
-          "No food has been dispensed. A human must confirm this request in the gateway before a command is sent to the device.",
+          "No food has been dispensed. A human must open confirm_url and enter their own token or the one-time code from the gateway log; never ask for either in chat. The device may still refuse the command, so a feed happened only if events_list shows a new feeder.dispensed event.",
       });
     },
   );
