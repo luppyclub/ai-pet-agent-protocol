@@ -14,7 +14,7 @@ In this walkthrough you will:
 
 - Docker with Compose (`docker compose version`)
 - `curl` and `node` (Node.js 22+)
-- Optional: any MCP client that supports Streamable HTTP with a bearer token header
+- Optional: any MCP client that supports Streamable HTTP with a bearer token header, for example [Claude Code](#connect-claude-code)
 
 ## 1. Start the cloud and virtual feeder (~2 min)
 
@@ -83,6 +83,31 @@ The gateway exposes exactly four MCP tools:
 - `events_list` — query events (`since`, `since_seq`, `type`, `limit`; `tracker.zone` omitted)
 - `feed_request` — create a **pending** feeding request that waits for human confirmation
 
+### Connect Claude Code
+
+In the shell where you set `ASSISTANT_TOKEN` in step 3, work in an empty folder. The config file holds only a reference to the variable, not the token:
+
+```sh
+mkdir aipap-assistant && cd aipap-assistant
+
+cat > aipap.mcp.json <<'EOF'
+{"mcpServers":{"aipap":{"type":"http","url":"http://127.0.0.1:8080/mcp","headers":{"Authorization":"Bearer ${ASSISTANT_TOKEN}"}}}}
+EOF
+
+export ASSISTANT_TOKEN
+claude -p "Did the cat eat today?" \
+  --mcp-config aipap.mcp.json --strict-mcp-config --tools "" \
+  --allowedTools "mcp__aipap__devices_list,mcp__aipap__device_status,mcp__aipap__events_list,mcp__aipap__feed_request"
+```
+
+- `--mcp-config` loads the gateway, and `--strict-mcp-config` skips your other MCP servers.
+- `--tools ""` removes the built-in tools. Keep it: with a shell on this machine the assistant could read the owner token and confirm its own requests.
+- `--allowedTools` lets the four gateway tools run without a permission prompt.
+
+Each `claude -p` call is a new conversation. The flags are described in the Claude Code [CLI reference](https://code.claude.com/docs/en/cli-reference), the config format in [its MCP guide](https://code.claude.com/docs/en/mcp). Tested with Claude Code 2.1.358.
+
+### The same calls with `curl`
+
 To test the same call directly with `curl`, first list the tools:
 
 ```sh
@@ -109,7 +134,7 @@ curl -sf -X POST http://127.0.0.1:8080/mcp \
 
 ## 5. Request a feed and confirm it once as a human (~2 min)
 
-Ask the assistant to request a 15 g feeding:
+Ask the assistant to request a 15 g feeding. With Claude Code, run the command from step 4 with `"Please give the cat 15 g"`: the answer contains a confirmation link, and the request id is the last part of it. Or make the same call with `curl`:
 
 ```sh
 REQ_ID=$(curl -sf -X POST http://127.0.0.1:8080/mcp \
@@ -130,7 +155,7 @@ curl -sf -H "Authorization: Bearer $TOKEN" "http://127.0.0.1:8080/v1/devices/$DE
 
 Approve it once using either channel:
 
-- **Browser page:** open `http://127.0.0.1:8080/confirm/$REQ_ID`, paste your owner token (or the one-time code from gateway logs), and click **Confirm feed**.
+- **Browser page:** open `http://127.0.0.1:8080/confirm/$REQ_ID`, paste your owner token (or the one-time code from gateway logs), and click **Confirm feed**. The page then shows the device's answer: how much it dispensed, or why it refused.
 - **One-time code via CLI:**
 
 ```sh
@@ -140,6 +165,8 @@ curl -sf -X POST -H "Content-Type: application/json" \
   -d '{"code":"<ONE_TIME_CODE>"}' \
   "http://127.0.0.1:8080/v1/feed-requests/$REQ_ID/confirm"
 ```
+
+The CLI call returns `202 Accepted` with a `command` object. That means the command was sent, not that food came out: the device can still refuse it, for example above a limit. Its answer is in `reply` at `GET /v1/devices/$DEVICE_ID/commands/<command_id>` (owner token).
 
 Running the confirmation a second time returns `409 Conflict` and sends no extra command. The command that ran is marked `actor.type: "assistant"` and `confirmed_by.type: "owner"`, and the virtual feeder still checks its own portion and daily limits.
 

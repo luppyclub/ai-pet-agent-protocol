@@ -21,6 +21,7 @@ const MESSAGE_ID_RE = /^[A-Za-z0-9_-]{8,64}$/;
 const UTC_TIMESTAMP_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})Z$/;
 const DEFAULT_COMMAND_TTL_S = 60;
 const MAX_COMMAND_TTL_S = 600;
+const CONFIRM_PAGE_REPLY_WAIT_MS = 5000;
 
 function parseStrictUtcTimestamp(value: unknown): number | null {
   if (typeof value !== "string") return null;
@@ -332,6 +333,34 @@ export function createGatewayServer(options: GatewayServerOptions): Server {
     };
   }
 
+  // Publishing a command says nothing about its outcome (§4.5), so the page waits for the device's reply.
+  async function confirmedNotice(commandId: string): Promise<{ kind: "ok" | "warn" | "err"; text: string }> {
+    const deadline = Date.now() + CONFIRM_PAGE_REPLY_WAIT_MS;
+    let replyJson = db.getCommand(commandId)?.reply_json;
+    while (!replyJson && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      replyJson = db.getCommand(commandId)?.reply_json;
+    }
+    if (!replyJson) {
+      return {
+        kind: "warn",
+        text: "Confirmed once and sent, but the device has not replied yet. The outcome is unknown: check the device events before requesting again.",
+      };
+    }
+    const reply = JSON.parse(replyJson) as { status: string; reason?: string; dispensed_g?: number | null };
+    if (reply.status === "done") {
+      const amount = typeof reply.dispensed_g === "number" ? `${reply.dispensed_g} g` : "food";
+      return { kind: "ok", text: `Confirmed once. The device dispensed ${amount}.` };
+    }
+    if (reply.status === "rejected") {
+      return { kind: "err", text: `The device refused the command (${reply.reason}). No food was dispensed.` };
+    }
+    return {
+      kind: "err",
+      text: `Dispensing did not finish (${reply.reason}). Check the feeder before requesting again.`,
+    };
+  }
+
   function executeDeny(
     requestId: string,
     decisionAuth: Extract<DecisionAuthResult, { ok: true }>,
@@ -477,10 +506,7 @@ export function createGatewayServer(options: GatewayServerOptions): Server {
                 deviceName,
                 effectiveStatus: effectiveFeedRequestStatus(rowAfter, nowFn()),
                 notice: confirmed.ok
-                  ? {
-                      kind: "ok",
-                      text: `Confirmed once. Command ${rowAfter.command_id} sent to device (device limits still apply).`,
-                    }
+                  ? await confirmedNotice(rowAfter.command_id!)
                   : { kind: "err", text: confirmed.message },
               }),
             );
