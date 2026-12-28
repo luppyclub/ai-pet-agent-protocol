@@ -86,6 +86,29 @@ export type DenyFeedRequestResult =
   | { outcome: "expired" }
   | { outcome: "invalid_code" };
 
+export interface ConfirmSessionRow {
+  session_id: string;
+  token_hash: string;
+  role: "owner" | "helper";
+  principal_id: string;
+  grant_id: string | null;
+  owner_token_hash: string | null;
+  created_at: string;
+  expires_at: string;
+  revoked_at: string | null;
+}
+
+export interface ConfirmTicketRow {
+  ticket_hash: string;
+  role: "owner" | "helper";
+  principal_id: string;
+  grant_id: string | null;
+  owner_token_hash: string | null;
+  created_at: string;
+  expires_at: string;
+  used_at: string | null;
+}
+
 export interface CareEventRow {
   event_id: string;
   device_id: string;
@@ -197,6 +220,29 @@ export class GatewayDatabase {
         payload_json TEXT NOT NULL,
         created_at TEXT NOT NULL,
         FOREIGN KEY (device_id) REFERENCES devices(device_id)
+      );
+
+      CREATE TABLE IF NOT EXISTS confirm_sessions (
+        session_id TEXT PRIMARY KEY,
+        token_hash TEXT NOT NULL UNIQUE,
+        role TEXT NOT NULL,
+        principal_id TEXT NOT NULL,
+        grant_id TEXT,
+        owner_token_hash TEXT,
+        created_at TEXT NOT NULL,
+        expires_at TEXT NOT NULL,
+        revoked_at TEXT
+      );
+
+      CREATE TABLE IF NOT EXISTS confirm_tickets (
+        ticket_hash TEXT PRIMARY KEY,
+        role TEXT NOT NULL,
+        principal_id TEXT NOT NULL,
+        grant_id TEXT,
+        owner_token_hash TEXT,
+        created_at TEXT NOT NULL,
+        expires_at TEXT NOT NULL,
+        used_at TEXT
       );
     `);
 
@@ -843,6 +889,94 @@ export class GatewayDatabase {
         .get(row.request_id) as unknown as FeedRequestRow;
       this.db.exec("COMMIT;");
       return { outcome: "denied", request: updated };
+    } catch (error) {
+      this.db.exec("ROLLBACK;");
+      throw error;
+    }
+  }
+
+  createConfirmSession(session: {
+    session_id: string;
+    token_hash: string;
+    role: "owner" | "helper";
+    principal_id: string;
+    grant_id: string | null;
+    owner_token_hash: string | null;
+    created_at: string;
+    expires_at: string;
+  }): void {
+    this.db
+      .prepare(
+        `INSERT INTO confirm_sessions
+         (session_id, token_hash, role, principal_id, grant_id, owner_token_hash, created_at, expires_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        session.session_id,
+        session.token_hash,
+        session.role,
+        session.principal_id,
+        session.grant_id,
+        session.owner_token_hash,
+        session.created_at,
+        session.expires_at,
+      );
+  }
+
+  getConfirmSessionByTokenHash(tokenHash: string): ConfirmSessionRow | undefined {
+    return this.db
+      .prepare(`SELECT * FROM confirm_sessions WHERE token_hash = ?`)
+      .get(tokenHash) as ConfirmSessionRow | undefined;
+  }
+
+  revokeConfirmSession(sessionId: string, nowIso: string): boolean {
+    const res = this.db
+      .prepare(`UPDATE confirm_sessions SET revoked_at = ? WHERE session_id = ? AND revoked_at IS NULL`)
+      .run(nowIso, sessionId);
+    return Number(res.changes) > 0;
+  }
+
+  createConfirmTicket(ticket: {
+    ticket_hash: string;
+    role: "owner" | "helper";
+    principal_id: string;
+    grant_id: string | null;
+    owner_token_hash: string | null;
+    created_at: string;
+    expires_at: string;
+  }): void {
+    this.db
+      .prepare(
+        `INSERT INTO confirm_tickets
+         (ticket_hash, role, principal_id, grant_id, owner_token_hash, created_at, expires_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        ticket.ticket_hash,
+        ticket.role,
+        ticket.principal_id,
+        ticket.grant_id,
+        ticket.owner_token_hash,
+        ticket.created_at,
+        ticket.expires_at,
+      );
+  }
+
+  consumeConfirmTicket(ticketHash: string, nowMs: number, nowIso: string): ConfirmTicketRow | null {
+    this.db.exec("BEGIN IMMEDIATE;");
+    try {
+      const row = this.db
+        .prepare(`SELECT * FROM confirm_tickets WHERE ticket_hash = ?`)
+        .get(ticketHash) as ConfirmTicketRow | undefined;
+      if (!row || row.used_at !== null || nowMs >= Date.parse(row.expires_at)) {
+        this.db.exec("ROLLBACK;");
+        return null;
+      }
+      this.db
+        .prepare(`UPDATE confirm_tickets SET used_at = ? WHERE ticket_hash = ? AND used_at IS NULL`)
+        .run(nowIso, ticketHash);
+      this.db.exec("COMMIT;");
+      return { ...row, used_at: nowIso };
     } catch (error) {
       this.db.exec("ROLLBACK;");
       throw error;
