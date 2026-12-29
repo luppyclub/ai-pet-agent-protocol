@@ -88,12 +88,14 @@ All endpoints except `GET /health` and `GET /v1/keys/{kid}` require `Authorizati
 | `POST /v1/grants` | Owner | Create a temporary helper (`read`/`feed`) or assistant (`read`/`feed_request`) grant (`principal_type`, `helper_id`, `device_ids`, `actions`, `expires_at`) |
 | `GET /v1/grants` | Owner | List grants (token hashes are never returned) |
 | `DELETE /v1/grants/{grantId}` | Owner | Immediately revoke a helper or assistant grant |
-| `POST /mcp` | Assistant only | Stateless MCP Streamable HTTP endpoint exposing `devices_list`, `device_status`, `events_list`, and `feed_request` (owner and helper tokens are rejected with `403` so the assistant cannot confirm its own requests) |
-| `GET /v1/feed-requests` | Owner, Helper (`feed`) | List pending and past assistant feed requests (code hashes are never returned) |
+| `POST /mcp` | Assistant only | Stateless MCP Streamable HTTP endpoint exposing `devices_list`, `device_status`, `events_list`, `feed_request`, and `feed_request_status` (owner and helper tokens are rejected with `403` so the assistant cannot confirm its own requests) |
+| `POST /v1/confirm-sessions` | Owner, Helper (`feed`) | Issue a single-use browser sign-in link (`login_url`, valid 2 min) for the confirmation UI; never accessible to assistants |
+| `GET /v1/feed-requests` | Owner, Helper (`feed`) | List pending and past assistant feed requests (includes `outcome`, `reply`, `command_status_url`; code hashes are never returned) |
 | `GET /v1/feed-requests/{id}` | Owner, Helper (`feed`) | Inspect one assistant feed request |
-| `POST /v1/feed-requests/{id}/confirm` | Owner, Helper (`feed`), or one-time code | Approve a pending feed request once; publishes a single `feeder.feed` command marked `actor: assistant` |
+| `POST /v1/feed-requests/{id}/confirm` | Owner, Helper (`feed`), or one-time code | Approve a pending feed request once and wait up to 5 s for the device reply (`200` with `outcome`/`reply`, or `202` with `confirm_url` and `command_status_url` if still waiting) |
 | `POST /v1/feed-requests/{id}/deny` | Owner, Helper (`feed`), or one-time code | Deny a pending feed request |
-| `GET / POST /confirm/{id}` | Human (token or one-time code) | Browser confirmation page for a pending assistant feed request |
+| `GET /confirm`, `POST /confirm/login`, `POST /confirm/logout`, `GET /confirm/sign-in/{ticket}` | Human (session cookie or token) | Browser sign-in (revocable 12 h `HttpOnly; SameSite=Strict; Path=/confirm` cookie) and pending feed request inbox |
+| `GET / POST /confirm/{id}` | Human (session cookie, token, or one-time code) | Browser confirmation page for a pending assistant feed request (one-click when signed in; shows latest device reply on refresh) |
 
 MCP cannot change limits, schedules, devices, or grants. Read-only tokens cannot call `feed_request`. Confirmation is single-use and the one-time code is never returned to the MCP client (it is logged by the gateway for operator use). See [`docs/DEMO.md`](../docs/DEMO.md) for a step-by-step walkthrough.
 

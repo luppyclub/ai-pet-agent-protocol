@@ -8,10 +8,23 @@ import {
   type GrantPrincipalType,
   type Principal,
 } from "./auth.js";
-import { CONFIRM_PAGE_HEADERS, renderConfirmErrorPage, renderConfirmPage } from "./confirm-page.js";
-import { canonicalizeJson, randomId, randomSecret, sha256Hex, type SigningKeyPair } from "./crypto.js";
-import type { DeviceRow, FeedRequestRow, GatewayDatabase, GrantRow } from "./db.js";
-import { handleMcpPostRequest, type FeedRequestCreatedNotice } from "./mcp.js";
+import {
+  CONFIRM_PAGE_HEADERS,
+  renderConfirmErrorPage,
+  renderConfirmInboxPage,
+  renderConfirmPage,
+  type ConfirmPageSession,
+} from "./confirm-page.js";
+import {
+  canonicalizeJson,
+  constantTimeHexEqual,
+  randomId,
+  randomSecret,
+  sha256Hex,
+  type SigningKeyPair,
+} from "./crypto.js";
+import type { CommandRow, ConfirmSessionRow, DeviceRow, FeedRequestRow, GatewayDatabase, GrantRow } from "./db.js";
+import { handleMcpPostRequest, summarizeFeedRequest, type FeedRequestCreatedNotice } from "./mcp.js";
 import { BrokerUnavailableError, formatUtcTimestamp, type GatewayMqtt } from "./mqtt.js";
 import type { DeviceSchemaValidators } from "./schemas.js";
 
@@ -21,7 +34,10 @@ const MESSAGE_ID_RE = /^[A-Za-z0-9_-]{8,64}$/;
 const UTC_TIMESTAMP_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})Z$/;
 const DEFAULT_COMMAND_TTL_S = 60;
 const MAX_COMMAND_TTL_S = 600;
-const CONFIRM_PAGE_REPLY_WAIT_MS = 5000;
+const CONFIRM_REPLY_WAIT_MS = 5000;
+const CONFIRM_SESSION_COOKIE = "aipap_confirm_session";
+const CONFIRM_SESSION_TTL_S = 12 * 3600;
+const CONFIRM_TICKET_TTL_S = 120;
 
 function parseStrictUtcTimestamp(value: unknown): number | null {
   if (typeof value !== "string") return null;
@@ -58,12 +74,51 @@ function sendJson(res: ServerResponse, status: number, body: unknown, extraHeade
   res.end(payload);
 }
 
-function sendHtml(res: ServerResponse, status: number, html: string): void {
+function sendHtml(
+  res: ServerResponse,
+  status: number,
+  html: string,
+  extraHeaders?: Record<string, string>,
+): void {
   res.writeHead(status, {
     ...CONFIRM_PAGE_HEADERS,
     "content-length": Buffer.byteLength(html),
+    ...extraHeaders,
   });
   res.end(html);
+}
+
+function sendRedirect(res: ServerResponse, location: string, extraHeaders?: Record<string, string>): void {
+  res.writeHead(303, {
+    location,
+    "cache-control": "no-store",
+    "referrer-policy": "no-referrer",
+    ...extraHeaders,
+  });
+  res.end();
+}
+
+function parseCookie(header: string | undefined, name: string): string | null {
+  if (!header) return null;
+  for (const part of header.split(";")) {
+    const eq = part.indexOf("=");
+    if (eq < 0) continue;
+    if (part.slice(0, eq).trim() === name) {
+      const value = part.slice(eq + 1).trim();
+      return value.length > 0 ? value : null;
+    }
+  }
+  return null;
+}
+
+function isSecureRequest(req: IncomingMessage, publicUrl?: string): boolean {
+  if (publicUrl && publicUrl.startsWith("https://")) return true;
+  const proto = req.headers["x-forwarded-proto"];
+  return proto === "https";
+}
+
+function buildSessionCookie(token: string, maxAgeS: number, secure: boolean): string {
+  return `${CONFIRM_SESSION_COOKIE}=${token}; HttpOnly; SameSite=Strict; Path=/confirm; Max-Age=${maxAgeS}${secure ? "; Secure" : ""}`;
 }
 
 function sendError(res: ServerResponse, status: number, code: string, message: string): void {
@@ -138,21 +193,33 @@ function formatGrant(row: GrantRow) {
   };
 }
 
-function formatFeedRequest(row: FeedRequestRow, nowMs: number, publicUrl?: string) {
+function formatFeedRequest(
+  row: FeedRequestRow,
+  nowMs: number,
+  publicUrl?: string,
+  command?: CommandRow,
+) {
   const baseUrl = publicUrl ? publicUrl.replace(/\/$/, "") : "";
+  const summary = summarizeFeedRequest(row, command, nowMs);
   return {
     request_id: row.request_id,
     device_id: row.device_id,
     amount_g: row.amount_g,
     reason: row.reason,
     assistant_id: row.assistant_id,
-    status: effectiveFeedRequestStatus(row, nowMs),
+    status: summary.status,
+    outcome: summary.outcome,
     created_at: row.created_at,
     expires_at: row.expires_at,
     confirmed_at: row.confirmed_at,
     denied_at: row.denied_at,
     confirmed_by: row.confirmed_by_json ? JSON.parse(row.confirmed_by_json) : null,
     command_id: row.command_id,
+    reply: summary.reply,
+    replied_at: summary.replied_at,
+    command_status_url: row.command_id
+      ? `${baseUrl}/v1/devices/${row.device_id}/commands/${row.command_id}`
+      : null,
     confirm_url: `${baseUrl}/confirm/${row.request_id}`,
   };
 }
@@ -333,32 +400,122 @@ export function createGatewayServer(options: GatewayServerOptions): Server {
     };
   }
 
-  // Publishing a command says nothing about its outcome (§4.5), so the page waits for the device's reply.
-  async function confirmedNotice(commandId: string): Promise<{ kind: "ok" | "warn" | "err"; text: string }> {
-    const deadline = Date.now() + CONFIRM_PAGE_REPLY_WAIT_MS;
-    let replyJson = db.getCommand(commandId)?.reply_json;
-    while (!replyJson && Date.now() < deadline) {
-      await new Promise((resolve) => setTimeout(resolve, 100));
-      replyJson = db.getCommand(commandId)?.reply_json;
-    }
-    if (!replyJson) {
-      return {
-        kind: "warn",
-        text: "Confirmed once and sent, but the device has not replied yet. The outcome is unknown: check the device events before requesting again.",
+  type HumanPrincipal =
+    | { role: "owner"; id: string }
+    | {
+        role: "helper";
+        id: string;
+        grant_id: string;
+        device_ids: string[];
+        actions: string[];
+        expires_at: string;
+        expires_at_ms: number;
       };
+
+  function toHumanPrincipal(principal: Principal): HumanPrincipal | null {
+    if (principal.role === "owner") return principal;
+    if (principal.role === "helper") {
+      return { ...principal, role: "helper" };
     }
-    const reply = JSON.parse(replyJson) as { status: string; reason?: string; dispensed_g?: number | null };
-    if (reply.status === "done") {
-      const amount = typeof reply.dispensed_g === "number" ? `${reply.dispensed_g} g` : "food";
-      return { kind: "ok", text: `Confirmed once. The device dispensed ${amount}.` };
+    return null;
+  }
+
+  type ResolvedConfirmSession = {
+    session: ConfirmSessionRow;
+    principal: HumanPrincipal;
+    pageSession: ConfirmPageSession;
+  };
+
+  function resolvePrincipalFromRecord(record: {
+    role: "owner" | "helper";
+    principal_id: string;
+    grant_id: string | null;
+    owner_token_hash: string | null;
+  }): HumanPrincipal | null {
+    if (record.role === "owner") {
+      if (!record.owner_token_hash || !auth.isOwnerTokenHashCurrent(record.owner_token_hash)) {
+        return null;
+      }
+      return { role: "owner", id: record.principal_id };
     }
-    if (reply.status === "rejected") {
-      return { kind: "err", text: `The device refused the command (${reply.reason}). No food was dispensed.` };
+    if (!record.grant_id) return null;
+    const grant = db.getGrantById(record.grant_id);
+    if (!grant || grant.revoked_at !== null || grant.principal_type === "assistant") return null;
+    const nowMs = nowFn();
+    const notBeforeMs = Date.parse(grant.not_before);
+    const expiresAtMs = Date.parse(grant.expires_at);
+    if (Number.isNaN(notBeforeMs) || Number.isNaN(expiresAtMs) || nowMs < notBeforeMs || nowMs >= expiresAtMs) {
+      return null;
     }
+    const actions = JSON.parse(grant.actions_json) as string[];
+    if (!actions.includes("feed")) return null;
     return {
-      kind: "err",
-      text: `Dispensing did not finish (${reply.reason}). Check the feeder before requesting again.`,
+      role: "helper",
+      id: grant.helper_id,
+      grant_id: grant.grant_id,
+      device_ids: JSON.parse(grant.device_ids_json) as string[],
+      actions,
+      expires_at: grant.expires_at,
+      expires_at_ms: expiresAtMs,
     };
+  }
+
+  function createBrowserSession(
+    principal: HumanPrincipal,
+    req: IncomingMessage,
+  ): { cookie: string; pageSession: ConfirmPageSession } {
+    const nowMs = nowFn();
+    let expiresAtMs = nowMs + CONFIRM_SESSION_TTL_S * 1000;
+    if (principal.role === "helper") {
+      expiresAtMs = Math.min(expiresAtMs, principal.expires_at_ms);
+    }
+    const maxAgeS = Math.max(1, Math.floor((expiresAtMs - nowMs) / 1000));
+    const rawToken = randomSecret(32);
+    db.createConfirmSession({
+      session_id: randomId("ses", 12),
+      token_hash: sha256Hex(rawToken),
+      role: principal.role,
+      principal_id: principal.id,
+      grant_id: principal.role === "helper" ? principal.grant_id : null,
+      owner_token_hash: principal.role === "owner" ? auth.getOwnerTokenHash() : null,
+      created_at: formatUtcTimestamp(nowMs),
+      expires_at: formatUtcTimestamp(expiresAtMs),
+    });
+    const csrfToken = sha256Hex(`${rawToken}:csrf`);
+    return {
+      cookie: buildSessionCookie(rawToken, maxAgeS, isSecureRequest(req, publicUrl)),
+      pageSession: { role: principal.role, principalId: principal.id, csrfToken },
+    };
+  }
+
+  function resolveConfirmSession(req: IncomingMessage): ResolvedConfirmSession | null {
+    const rawToken = parseCookie(req.headers.cookie, CONFIRM_SESSION_COOKIE);
+    if (!rawToken) return null;
+    const session = db.getConfirmSessionByTokenHash(sha256Hex(rawToken));
+    if (!session || session.revoked_at !== null) return null;
+    if (nowFn() >= Date.parse(session.expires_at)) return null;
+    const principal = resolvePrincipalFromRecord(session);
+    if (!principal) return null;
+    return {
+      session,
+      principal,
+      pageSession: {
+        role: principal.role,
+        principalId: principal.id,
+        csrfToken: sha256Hex(`${rawToken}:csrf`),
+      },
+    };
+  }
+
+  // Publishing a command says nothing about its outcome (§4.5), so wait briefly for the device's reply.
+  async function waitForCommandReply(commandId: string): Promise<CommandRow | undefined> {
+    const deadline = Date.now() + CONFIRM_REPLY_WAIT_MS;
+    let command = db.getCommand(commandId);
+    while (!command?.reply_json && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      command = db.getCommand(commandId);
+    }
+    return command;
   }
 
   function executeDeny(
@@ -425,10 +582,130 @@ export function createGatewayServer(options: GatewayServerOptions): Server {
         return;
       }
 
+      // Human confirmation inbox & session endpoints (never accept assistant tokens).
+      if (pathname === "/confirm" && method === "GET") {
+        const resolved = resolveConfirmSession(req);
+        if (!resolved) {
+          sendHtml(res, 200, renderConfirmInboxPage({ session: null }));
+          return;
+        }
+        const nowMs = nowFn();
+        const nowIso = formatUtcTimestamp(nowMs);
+        const rows =
+          resolved.principal.role === "owner"
+            ? db.listFeedRequests(undefined, "pending", nowIso)
+            : db.listFeedRequests(resolved.principal.device_ids, "pending", nowIso);
+        const requests = rows.map((request) => ({
+          request,
+          deviceName: db.getDevice(request.device_id)?.name ?? request.device_id,
+        }));
+        sendHtml(res, 200, renderConfirmInboxPage({ session: resolved.pageSession, requests }));
+        return;
+      }
+
+      if (pathname === "/confirm/login" && method === "POST") {
+        const form = await readFormBody(req);
+        const token = form.get("token")?.trim() ?? "";
+        const principal = auth.authenticate(token ? `Bearer ${token}` : undefined);
+        if (!principal) {
+          sendHtml(
+            res,
+            401,
+            renderConfirmInboxPage({
+              session: null,
+              notice: { kind: "err", text: "Valid owner or helper bearer token required." },
+            }),
+          );
+          return;
+        }
+        if (principal.role === "assistant" || !hasAction(principal, "feed")) {
+          sendHtml(
+            res,
+            403,
+            renderConfirmInboxPage({
+              session: null,
+              notice: { kind: "err", text: "Assistants and read-only grants cannot sign in to confirm feeds." },
+            }),
+          );
+          return;
+        }
+        const human = toHumanPrincipal(principal);
+        if (!human) {
+          sendHtml(
+            res,
+            403,
+            renderConfirmInboxPage({
+              session: null,
+              notice: { kind: "err", text: "Assistants and read-only grants cannot sign in to confirm feeds." },
+            }),
+          );
+          return;
+        }
+        const { cookie } = createBrowserSession(human, req);
+        sendRedirect(res, "/confirm", { "set-cookie": cookie });
+        return;
+      }
+
+      if (pathname === "/confirm/logout" && method === "POST") {
+        const resolved = resolveConfirmSession(req);
+        const form = await readFormBody(req);
+        const csrf = form.get("csrf_token") ?? "";
+        if (resolved && !constantTimeHexEqual(sha256Hex(csrf), sha256Hex(resolved.pageSession.csrfToken))) {
+          sendHtml(res, 403, renderConfirmErrorPage("Invalid request", "CSRF check failed."));
+          return;
+        }
+        if (resolved) {
+          db.revokeConfirmSession(resolved.session.session_id, formatUtcTimestamp(nowFn()));
+        }
+        sendRedirect(res, "/confirm", {
+          "set-cookie": buildSessionCookie("", 0, isSecureRequest(req, publicUrl)),
+        });
+        return;
+      }
+
+      const signInMatch = /^\/confirm\/sign-in\/([A-Za-z0-9_-]{16,128})$/.exec(pathname);
+      if (signInMatch && method === "GET") {
+        const nowMs = nowFn();
+        const ticket = db.consumeConfirmTicket(sha256Hex(signInMatch[1]!), nowMs, formatUtcTimestamp(nowMs));
+        if (!ticket) {
+          sendHtml(
+            res,
+            403,
+            renderConfirmErrorPage("Invalid sign-in link", "This sign-in link is invalid, expired, or already used."),
+          );
+          return;
+        }
+        const principal = resolvePrincipalFromRecord(ticket);
+        if (!principal) {
+          sendHtml(
+            res,
+            403,
+            renderConfirmErrorPage("Sign-in denied", "The owner token or helper grant for this link is no longer active."),
+          );
+          return;
+        }
+        const human = toHumanPrincipal(principal);
+        if (!human) {
+          sendHtml(
+            res,
+            403,
+            renderConfirmInboxPage({
+              session: null,
+              notice: { kind: "err", text: "Assistants and read-only grants cannot sign in to confirm feeds." },
+            }),
+          );
+          return;
+        }
+        const { cookie } = createBrowserSession(human, req);
+        sendRedirect(res, "/confirm", { "set-cookie": cookie });
+        return;
+      }
+
       // Human confirmation page for pending assistant feed requests (§7).
       const confirmPageMatch = /^\/confirm\/([A-Za-z0-9_-]{8,64})$/.exec(pathname);
       if (confirmPageMatch) {
         const requestId = confirmPageMatch[1]!;
+        const resolvedSession = resolveConfirmSession(req);
         if (method === "GET") {
           const row = db.getFeedRequest(requestId);
           if (!row) {
@@ -436,14 +713,18 @@ export function createGatewayServer(options: GatewayServerOptions): Server {
             return;
           }
           const device = db.getDevice(row.device_id);
-          const effectiveStatus = effectiveFeedRequestStatus(row, nowFn());
+          const nowMs = nowFn();
+          const command = row.command_id ? db.getCommand(row.command_id) : undefined;
+          const summary = summarizeFeedRequest(row, command, nowMs);
           sendHtml(
             res,
             200,
             renderConfirmPage({
               request: row,
               deviceName: device?.name ?? row.device_id,
-              effectiveStatus,
+              effectiveStatus: summary.status,
+              notice: row.status === "confirmed" ? summary.notice : undefined,
+              session: resolvedSession?.pageSession ?? null,
             }),
           );
           return;
@@ -452,6 +733,7 @@ export function createGatewayServer(options: GatewayServerOptions): Server {
           const form = await readFormBody(req);
           const token = form.get("token")?.trim() ?? "";
           const code = form.get("code")?.trim() ?? "";
+          const remember = form.get("remember") === "1";
           const action = form.get("action");
           const rowBefore = db.getFeedRequest(requestId);
           if (!rowBefore) {
@@ -461,8 +743,53 @@ export function createGatewayServer(options: GatewayServerOptions): Server {
           const device = db.getDevice(rowBefore.device_id);
           const deviceName = device?.name ?? rowBefore.device_id;
 
-          const authHeader = token ? `Bearer ${token}` : req.headers.authorization;
-          const decisionAuth = resolveDecisionAuth(requestId, authHeader, code || undefined);
+          let decisionAuth: DecisionAuthResult;
+          let extraHeaders: Record<string, string> | undefined;
+          let activePageSession: ConfirmPageSession | null = resolvedSession?.pageSession ?? null;
+
+          if (token || req.headers.authorization !== undefined) {
+            const authHeader = token ? `Bearer ${token}` : req.headers.authorization;
+            decisionAuth = resolveDecisionAuth(requestId, authHeader, undefined);
+            if (decisionAuth.ok && remember && decisionAuth.principal) {
+              const human = toHumanPrincipal(decisionAuth.principal);
+              if (human) {
+                const created = createBrowserSession(human, req);
+                extraHeaders = { "set-cookie": created.cookie };
+                activePageSession = created.pageSession;
+              }
+            }
+          } else if (code) {
+            decisionAuth = resolveDecisionAuth(requestId, undefined, code);
+          } else if (resolvedSession) {
+            const csrf = form.get("csrf_token") ?? "";
+            if (!constantTimeHexEqual(sha256Hex(csrf), sha256Hex(resolvedSession.pageSession.csrfToken))) {
+              sendHtml(
+                res,
+                403,
+                renderConfirmPage({
+                  request: rowBefore,
+                  deviceName,
+                  effectiveStatus: effectiveFeedRequestStatus(rowBefore, nowFn()),
+                  notice: { kind: "err", text: "CSRF check failed. Reload the page and try again." },
+                  session: resolvedSession.pageSession,
+                }),
+              );
+              return;
+            }
+            if (!canAccessDevice(resolvedSession.principal, rowBefore.device_id)) {
+              decisionAuth = { ok: false, status: 404, code: "not_found", message: "Feed request not found" };
+            } else {
+              decisionAuth = { ok: true, principal: resolvedSession.principal };
+            }
+          } else {
+            decisionAuth = {
+              ok: false,
+              status: 401,
+              code: "unauthorized",
+              message: "Sign in first, or provide your bearer token or the one-time confirmation code",
+            };
+          }
+
           if (!decisionAuth.ok) {
             sendHtml(
               res,
@@ -472,7 +799,9 @@ export function createGatewayServer(options: GatewayServerOptions): Server {
                 deviceName,
                 effectiveStatus: effectiveFeedRequestStatus(rowBefore, nowFn()),
                 notice: { kind: "err", text: decisionAuth.message },
+                session: activePageSession,
               }),
+              extraHeaders,
             );
             return;
           }
@@ -490,7 +819,9 @@ export function createGatewayServer(options: GatewayServerOptions): Server {
                 notice: denied.ok
                   ? { kind: "warn", text: "Feed request denied. No command was sent." }
                   : { kind: "err", text: denied.message },
+                session: activePageSession,
               }),
+              extraHeaders,
             );
             return;
           }
@@ -498,17 +829,20 @@ export function createGatewayServer(options: GatewayServerOptions): Server {
           if (action === "confirm") {
             const confirmed = await executeConfirm(requestId, decisionAuth);
             const rowAfter = db.getFeedRequest(requestId) ?? rowBefore;
+            const commandRow =
+              confirmed.ok && rowAfter.command_id ? await waitForCommandReply(rowAfter.command_id) : undefined;
+            const summary = summarizeFeedRequest(rowAfter, commandRow, nowFn());
             sendHtml(
               res,
               confirmed.ok ? 200 : confirmed.status,
               renderConfirmPage({
                 request: rowAfter,
                 deviceName,
-                effectiveStatus: effectiveFeedRequestStatus(rowAfter, nowFn()),
-                notice: confirmed.ok
-                  ? await confirmedNotice(rowAfter.command_id!)
-                  : { kind: "err", text: confirmed.message },
+                effectiveStatus: summary.status,
+                notice: confirmed.ok ? summary.notice : { kind: "err", text: confirmed.message },
+                session: activePageSession,
               }),
+              extraHeaders,
             );
             return;
           }
@@ -521,7 +855,9 @@ export function createGatewayServer(options: GatewayServerOptions): Server {
               deviceName,
               effectiveStatus: effectiveFeedRequestStatus(rowBefore, nowFn()),
               notice: { kind: "err", text: "Unknown form action." },
+              session: activePageSession,
             }),
+            extraHeaders,
           );
           return;
         }
@@ -558,7 +894,16 @@ export function createGatewayServer(options: GatewayServerOptions): Server {
           });
           return;
         }
-        sendJson(res, confirmed.status, confirmed.data);
+        const rowAfter = db.getFeedRequest(requestId!)!;
+        const commandRow = rowAfter.command_id ? await waitForCommandReply(rowAfter.command_id) : undefined;
+        const nowMs = nowFn();
+        const summary = summarizeFeedRequest(rowAfter, commandRow, nowMs);
+        const httpStatus = summary.reply !== null ? 200 : 202;
+        sendJson(res, httpStatus, {
+          ...formatFeedRequest(rowAfter, nowMs, publicUrl, commandRow),
+          command: confirmed.data.command,
+          message: summary.notice.text,
+        });
         return;
       }
 
@@ -630,6 +975,42 @@ export function createGatewayServer(options: GatewayServerOptions): Server {
         return;
       }
 
+      // --- Single-use browser sign-in ticket for human confirmation UI (never assistants) ---
+      if (method === "POST" && pathname === "/v1/confirm-sessions") {
+        if (principal.role === "assistant" || !hasAction(principal, "feed")) {
+          sendError(res, 403, "forbidden", "Owner or helper with feed action required");
+          return;
+        }
+        const nowMs = nowFn();
+        let expiresAtMs = nowMs + CONFIRM_TICKET_TTL_S * 1000;
+        if (principal.role === "helper") {
+          expiresAtMs = Math.min(expiresAtMs, principal.expires_at_ms);
+        }
+        if (expiresAtMs <= nowMs) {
+          sendError(res, 401, "unauthorized", "Grant expired");
+          return;
+        }
+        const ticket = randomSecret(24);
+        const expiresAt = formatUtcTimestamp(expiresAtMs);
+        db.createConfirmTicket({
+          ticket_hash: sha256Hex(ticket),
+          role: principal.role,
+          principal_id: principal.id,
+          grant_id: principal.role === "helper" ? principal.grant_id : null,
+          owner_token_hash: principal.role === "owner" ? auth.getOwnerTokenHash() : null,
+          created_at: formatUtcTimestamp(nowMs),
+          expires_at: expiresAt,
+        });
+        const baseUrl = publicUrl ? publicUrl.replace(/\/$/, "") : "";
+        sendJson(res, 201, {
+          login_url: `${baseUrl}/confirm/sign-in/${ticket}`,
+          expires_at: expiresAt,
+          role: principal.role,
+          principal_id: principal.id,
+        });
+        return;
+      }
+
       // --- Pending feed requests (human read endpoints) ---
       if (method === "GET" && pathname === "/v1/feed-requests") {
         if (principal.role === "assistant" || !hasAction(principal, "feed")) {
@@ -646,7 +1027,9 @@ export function createGatewayServer(options: GatewayServerOptions): Server {
             ? db.listFeedRequests(undefined, statusFilter, nowIso)
             : db.listFeedRequests(principal.device_ids, statusFilter, nowIso);
         sendJson(res, 200, {
-          feed_requests: rows.map((r) => formatFeedRequest(r, nowMs, publicUrl)),
+          feed_requests: rows.map((r) =>
+            formatFeedRequest(r, nowMs, publicUrl, r.command_id ? db.getCommand(r.command_id) : undefined),
+          ),
         });
         return;
       }
@@ -662,7 +1045,8 @@ export function createGatewayServer(options: GatewayServerOptions): Server {
           sendError(res, 404, "not_found", "Feed request not found");
           return;
         }
-        sendJson(res, 200, formatFeedRequest(row, nowFn(), publicUrl));
+        const command = row.command_id ? db.getCommand(row.command_id) : undefined;
+        sendJson(res, 200, formatFeedRequest(row, nowFn(), publicUrl, command));
         return;
       }
 

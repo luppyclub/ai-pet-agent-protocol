@@ -358,7 +358,7 @@ describe("MCP server and human-confirmed feed requests", () => {
       const toolsRes = await assistantClient.listTools();
       assert.deepEqual(
         toolsRes.tools.map((t) => t.name).sort(),
-        ["device_status", "devices_list", "events_list", "feed_request"],
+        ["device_status", "devices_list", "events_list", "feed_request", "feed_request_status"],
       );
 
       // 5. Verify device isolation: dev2 is not visible or accessible.
@@ -384,6 +384,15 @@ describe("MCP server and human-confirmed feed requests", () => {
           await httpJson(baseUrl, "POST", `/v1/devices/${dev1Id}/commands`, assistantToken, {
             type: "feeder.feed",
             params: { amount_g: 10 },
+          })
+        ).status,
+        403,
+      );
+      assert.equal(
+        (
+          await httpJson(baseUrl, "POST", `/v1/devices/${dev1Id}/commands`, assistantToken, {
+            type: "feeder.set_limits",
+            params: { portion_max_g: 200, daily_max_g: 200 },
           })
         ).status,
         403,
@@ -464,15 +473,43 @@ describe("MCP server and human-confirmed feed requests", () => {
       assert.equal(pageHtml.includes("<script>"), false);
       assert.equal(pageHtml.includes("&lt;script&gt;alert(1)&lt;/script&gt;"), true);
 
-      // 9. Confirm with the one-time code: dispenses 20g ONCE, marked actor=assistant, confirmed_by=owner.
+      // 8b. Assistant can inspect its own pending request, but not leak codes or read another assistant's request.
+      const pendingStatus = parseToolJson(
+        await assistantClient.callTool({ name: "feed_request_status", arguments: { request_id: requestId } }),
+      );
+      assert.equal(pendingStatus.status, "pending");
+      assert.equal(pendingStatus.outcome, "pending_confirmation");
+      assert.equal("confirm_code" in pendingStatus, false);
+      assert.equal("confirmed_by" in pendingStatus, false);
+
+      // 9. Confirm with the one-time code: waits for device reply, returns 200 with outcome=done and status URLs.
       const confirm1 = await httpJson(baseUrl, "POST", `/v1/feed-requests/${requestId}/confirm`, undefined, {
         code: notice.confirm_code,
       });
-      assert.equal(confirm1.status, 202);
+      assert.equal(confirm1.status, 200);
+      assert.equal(confirm1.data.outcome, "done");
+      assert.equal((confirm1.data.reply as { status: string; dispensed_g: number }).status, "done");
+      assert.equal((confirm1.data.reply as { status: string; dispensed_g: number }).dispensed_g, 20);
       const cmdId1 = confirm1.data.command_id as string;
+      assert.equal(
+        confirm1.data.command_status_url,
+        `http://127.0.0.1:8080/v1/devices/${dev1Id}/commands/${cmdId1}`,
+      );
+      assert.equal(confirm1.data.confirm_url, `http://127.0.0.1:8080/confirm/${requestId}`);
       const cmd1 = confirm1.data.command as Record<string, unknown>;
       assert.deepEqual(cmd1.actor, { type: "assistant", id: "agt_helper_01" });
       assert.deepEqual(cmd1.confirmed_by, { type: "owner", id: "usr_owner_01" });
+
+      const doneStatus = parseToolJson(
+        await assistantClient.callTool({ name: "feed_request_status", arguments: { request_id: requestId } }),
+      );
+      assert.equal(doneStatus.status, "confirmed");
+      assert.equal(doneStatus.outcome, "done");
+      assert.equal((doneStatus.reply as { dispensed_g: number }).dispensed_g, 20);
+
+      // Refreshing /confirm/{id} without auth also shows the device's reply.
+      const refreshedDoneHtml = await fetch(`${baseUrl}/confirm/${requestId}`).then((r) => r.text());
+      assert.match(refreshedDoneHtml, /The device dispensed 20 g\./);
 
       await waitFor(async () => {
         const ev = await assistantClient.callTool({
@@ -523,21 +560,87 @@ describe("MCP server and human-confirmed feed requests", () => {
           headers: { "content-type": "application/x-www-form-urlencoded" },
           body: new URLSearchParams({ token: ownerToken, action: "confirm" }),
         }).then((r) => r.text());
-      const overLimit = parseToolJson(
-        await assistantClient.callTool({ name: "feed_request", arguments: { device_id: dev1Id, amount_g: 100 } }),
+      // feed_request rejects portions above known device limits immediately without creating a request.
+      const countBeforeOverLimit = db.listFeedRequests().length;
+      const noticesBeforeOverLimit = notices.size;
+      const overPortion = await assistantClient.callTool({
+        name: "feed_request",
+        arguments: { device_id: dev1Id, amount_g: 100 },
+      });
+      assert.equal(overPortion.isError, true);
+      assert.equal((parseToolJson(overPortion).error as { code: string }).code, "portion_limit");
+      assert.equal(db.listFeedRequests().length, countBeforeOverLimit);
+      assert.equal(notices.size, noticesBeforeOverLimit);
+
+      const belowStep = await assistantClient.callTool({
+        name: "feed_request",
+        arguments: { device_id: dev1Id, amount_g: 2 },
+      });
+      assert.equal(belowStep.isError, true);
+      assert.equal((parseToolJson(belowStep).error as { code: string }).code, "below_step");
+      assert.equal(db.listFeedRequests().length, countBeforeOverLimit);
+
+      // Below device step_g (if step_g > 1) and daily_limit are also rejected immediately.
+      const savedDev1State = db.getDevice(dev1Id)!.state_json!;
+      const parsedDev1State = JSON.parse(savedDev1State) as { feeder: { used_g: number; limits: { portion_max_g: number; daily_max_g: number } | null } };
+      db.updateState(
+        dev1Id,
+        JSON.stringify({ ...parsedDev1State, feeder: { ...parsedDev1State.feeder, used_g: 100 } }),
+        formatUtcTimestamp(serverTimeMs),
       );
-      assert.match(await confirmForm(overLimit.request_id as string), /refused the command \(portion_limit\)/);
+      const overDaily = await assistantClient.callTool({
+        name: "feed_request",
+        arguments: { device_id: dev1Id, amount_g: 30 },
+      });
+      assert.equal(overDaily.isError, true);
+      assert.equal((parseToolJson(overDaily).error as { code: string }).code, "daily_limit");
+      assert.equal(db.listFeedRequests().length, countBeforeOverLimit);
+
+      // limits_unset is rejected immediately when the device reports limits: null.
+      db.updateState(
+        dev1Id,
+        JSON.stringify({ ...parsedDev1State, feeder: { ...parsedDev1State.feeder, limits: null } }),
+        formatUtcTimestamp(serverTimeMs),
+      );
+      const unsetLimits = await assistantClient.callTool({
+        name: "feed_request",
+        arguments: { device_id: dev1Id, amount_g: 10 },
+      });
+      assert.equal(unsetLimits.isError, true);
+      assert.equal((parseToolJson(unsetLimits).error as { code: string }).code, "limits_unset");
+      assert.equal(db.listFeedRequests().length, countBeforeOverLimit);
+      db.updateState(dev1Id, savedDev1State, formatUtcTimestamp(serverTimeMs));
+
+      // The page and feed_request_status still report a device refusal if limits were lowered after creation.
+      const seedOverLimitId = "freq_overlim_0001";
+      db.createFeedRequest({
+        request_id: seedOverLimitId,
+        device_id: dev1Id,
+        amount_g: 100,
+        reason: null,
+        assistant_id: "agt_helper_01",
+        grant_id: assistantGrant.data.grant_id as string,
+        confirm_code_hash: "unused",
+        created_at: formatUtcTimestamp(serverTimeMs),
+        expires_at: formatUtcTimestamp(serverTimeMs + 300_000),
+      });
+      assert.match(await confirmForm(seedOverLimitId), /refused the command \(portion_limit\)/);
+      const rejectedStatus = parseToolJson(
+        await assistantClient.callTool({ name: "feed_request_status", arguments: { request_id: seedOverLimitId } }),
+      );
+      assert.equal(rejectedStatus.outcome, "rejected");
+      assert.equal((rejectedStatus.reply as { reason: string }).reason, "portion_limit");
       assert.equal(feeder1.getState().feeder.used_g, 30);
 
       // dev2 has no device connected: the test stands in for its reply, then leaves one command unanswered.
-      const requestForDev2 = (requestId: string) => {
+      const requestForDev2 = (requestId: string, grantId: string | null = null) => {
         db.createFeedRequest({
           request_id: requestId,
           device_id: dev2Id,
           amount_g: 10,
           reason: null,
           assistant_id: "agt_helper_01",
-          grant_id: null,
+          grant_id: grantId,
           confirm_code_hash: "unused",
           created_at: formatUtcTimestamp(serverTimeMs),
           expires_at: formatUtcTimestamp(serverTimeMs + 300_000),
@@ -553,7 +656,217 @@ describe("MCP server and human-confirmed feed requests", () => {
         formatUtcTimestamp(serverTimeMs),
       );
       assert.match(await failedPage, /did not finish \(jam\)/);
+      const ownerFailedView = await httpJson(baseUrl, "GET", "/v1/feed-requests/freq_failed_0001", ownerToken);
+      assert.equal(ownerFailedView.status, 200);
+      assert.equal(ownerFailedView.data.outcome, "failed");
+      assert.equal((ownerFailedView.data.reply as { reason: string }).reason, "jam");
       assert.match(await requestForDev2("freq_silent_0001"), /has not replied yet\. The outcome is unknown/);
+
+      // Assistant scoped to dev2 sees failed (jam) and sent/unknown outcomes via feed_request_status.
+      const dev2Grant = await httpJson(baseUrl, "POST", "/v1/grants", ownerToken, {
+        helper_id: "agt_dev2_0001",
+        principal_type: "assistant",
+        device_ids: [dev2Id],
+        actions: ["read", "feed_request"],
+        expires_at: formatUtcTimestamp(serverTimeMs + 3600_000),
+      });
+      assert.equal(dev2Grant.status, 201);
+      const dev2Client = await connectMcpClient(baseUrl, dev2Grant.data.token as string);
+      clients.push(dev2Client);
+
+      const dev2FailReq = parseToolJson(
+        await dev2Client.callTool({ name: "feed_request", arguments: { device_id: dev2Id, amount_g: 10 } }),
+      );
+      const dev2FailId = dev2FailReq.request_id as string;
+      const dev2FailConfirm = httpJson(baseUrl, "POST", `/v1/feed-requests/${dev2FailId}/confirm`, ownerToken, {});
+      const dev2FailCmdId = await waitFor(() => db.getFeedRequest(dev2FailId)?.command_id ?? undefined);
+      db.saveCommandReply(
+        dev2Id,
+        dev2FailCmdId,
+        JSON.stringify({ status: "failed", reason: "jam" }),
+        formatUtcTimestamp(serverTimeMs),
+      );
+      const dev2FailApiRes = await dev2FailConfirm;
+      assert.equal(dev2FailApiRes.status, 200);
+      assert.equal(dev2FailApiRes.data.outcome, "failed");
+      assert.equal((dev2FailApiRes.data.reply as { reason: string }).reason, "jam");
+      const dev2FailStatus = parseToolJson(
+        await dev2Client.callTool({ name: "feed_request_status", arguments: { request_id: dev2FailId } }),
+      );
+      assert.equal(dev2FailStatus.outcome, "failed");
+      assert.equal((dev2FailStatus.reply as { reason: string }).reason, "jam");
+
+      // Verify dev1 assistant cannot read dev2 request (isolated as not_found).
+      const dev2StatusForDev1Assistant = await assistantClient.callTool({
+        name: "feed_request_status",
+        arguments: { request_id: dev2FailId },
+      });
+      assert.equal(dev2StatusForDev1Assistant.isError, true);
+      assert.equal((parseToolJson(dev2StatusForDev1Assistant).error as { code: string }).code, "not_found");
+
+      // Verify sent -> unknown transition when command expires without a device reply.
+      const dev2SilentReq = parseToolJson(
+        await dev2Client.callTool({ name: "feed_request", arguments: { device_id: dev2Id, amount_g: 10 } }),
+      );
+      const dev2SilentId = dev2SilentReq.request_id as string;
+      const dev2SilentConfirm = await httpJson(
+        baseUrl,
+        "POST",
+        `/v1/feed-requests/${dev2SilentId}/confirm`,
+        ownerToken,
+        {},
+      );
+      assert.equal(dev2SilentConfirm.status, 202);
+      assert.equal(dev2SilentConfirm.data.outcome, "sent");
+      assert.equal(dev2SilentConfirm.data.reply, null);
+      assert.equal(
+        dev2SilentConfirm.data.command_status_url,
+        `http://127.0.0.1:8080/v1/devices/${dev2Id}/commands/${dev2SilentConfirm.data.command_id}`,
+      );
+      assert.equal(dev2SilentConfirm.data.confirm_url, `http://127.0.0.1:8080/confirm/${dev2SilentId}`);
+      const dev2SentStatus = parseToolJson(
+        await dev2Client.callTool({ name: "feed_request_status", arguments: { request_id: dev2SilentId } }),
+      );
+      assert.equal(dev2SentStatus.outcome, "sent");
+      serverTimeMs += 61_000;
+      const dev2UnknownStatus = parseToolJson(
+        await dev2Client.callTool({ name: "feed_request_status", arguments: { request_id: dev2SilentId } }),
+      );
+      assert.equal(dev2UnknownStatus.outcome, "unknown");
+      serverTimeMs -= 61_000;
+
+      // Another assistant grant cannot inspect this assistant's request (isolated as not_found).
+      const foreignReqCheck = await roClient.callTool({
+        name: "feed_request_status",
+        arguments: { request_id: seedOverLimitId },
+      });
+      assert.equal(foreignReqCheck.isError, true);
+      assert.equal((parseToolJson(foreignReqCheck).error as { code: string }).code, "not_found");
+
+      // Human browser session: single-use login link, inbox, one-click confirm without token/code, CSRF, logout.
+      assert.equal((await httpJson(baseUrl, "POST", "/v1/confirm-sessions", assistantToken, {})).status, 403);
+      assert.equal((await httpJson(baseUrl, "POST", "/v1/confirm-sessions", helperRoToken, {})).status, 403);
+      assert.equal(
+        (
+          await fetch(`${baseUrl}/confirm/login`, {
+            method: "POST",
+            headers: { "content-type": "application/x-www-form-urlencoded" },
+            body: new URLSearchParams({ token: assistantToken }),
+            redirect: "manual",
+          })
+        ).status,
+        403,
+      );
+
+      const sessionTicketRes = await httpJson(baseUrl, "POST", "/v1/confirm-sessions", ownerToken, {});
+      assert.equal(sessionTicketRes.status, 201);
+      const loginUrlPath = new URL(sessionTicketRes.data.login_url as string).pathname;
+      const signInRes = await fetch(`${baseUrl}${loginUrlPath}`, { redirect: "manual" });
+      assert.equal(signInRes.status, 303);
+      assert.equal(signInRes.headers.get("location"), "/confirm");
+      const setCookie = signInRes.headers.get("set-cookie") ?? "";
+      assert.match(setCookie, /HttpOnly/i);
+      assert.match(setCookie, /SameSite=Strict/i);
+      assert.match(setCookie, /Path=\/confirm/);
+      const ownerCookie = setCookie.split(";")[0]!;
+
+      // Sign-in ticket is single-use.
+      assert.equal((await fetch(`${baseUrl}${loginUrlPath}`, { redirect: "manual" })).status, 403);
+
+      // Signed-in inbox lists pending requests; confirmation page has no token/code inputs.
+      const sessionReq = parseToolJson(
+        await assistantClient.callTool({ name: "feed_request", arguments: { device_id: dev1Id, amount_g: 5 } }),
+      );
+      const sessionReqId = sessionReq.request_id as string;
+      const inboxHtml = await fetch(`${baseUrl}/confirm`, { headers: { cookie: ownerCookie } }).then((r) => r.text());
+      assert.equal(inboxHtml.includes(sessionReqId), true);
+      const signedInPageHtml = await fetch(`${baseUrl}/confirm/${sessionReqId}`, {
+        headers: { cookie: ownerCookie },
+      }).then((r) => r.text());
+      assert.equal(signedInPageHtml.includes('name="token"'), false);
+      assert.equal(signedInPageHtml.includes('name="code"'), false);
+      const csrfMatch = /name="csrf_token" value="([a-f0-9]+)"/.exec(signedInPageHtml);
+      assert.ok(csrfMatch, "signed-in confirm page should include csrf_token");
+
+      // Missing CSRF token is rejected (403); valid CSRF token confirms without token/code.
+      const badCsrfRes = await fetch(`${baseUrl}/confirm/${sessionReqId}`, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded", cookie: ownerCookie },
+        body: new URLSearchParams({ action: "confirm", csrf_token: "wrong" }),
+      });
+      assert.equal(badCsrfRes.status, 403);
+      const goodSessionConfirm = await fetch(`${baseUrl}/confirm/${sessionReqId}`, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded", cookie: ownerCookie },
+        body: new URLSearchParams({ action: "confirm", csrf_token: csrfMatch[1]! }),
+      });
+      assert.equal(goodSessionConfirm.status, 200);
+      assert.match(await goodSessionConfirm.text(), /The device dispensed 5 g\./);
+      await waitFor(() => feeder1.getState().feeder.used_g === 35);
+
+      // One-time code form submission NEVER issues a browser session cookie.
+      const codeOnlyReq = parseToolJson(
+        await assistantClient.callTool({ name: "feed_request", arguments: { device_id: dev1Id, amount_g: 5 } }),
+      );
+      const codeOnlyReqId = codeOnlyReq.request_id as string;
+      const codeOnlyRes = await fetch(`${baseUrl}/confirm/${codeOnlyReqId}`, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({ code: notices.get(codeOnlyReqId)!.confirm_code, remember: "1", action: "deny" }),
+      });
+      assert.equal(codeOnlyRes.status, 200);
+      assert.equal(codeOnlyRes.headers.get("set-cookie"), null);
+
+      // remember=1 with owner token on /confirm/{id} issues a session cookie.
+      const rememberReq = parseToolJson(
+        await assistantClient.callTool({ name: "feed_request", arguments: { device_id: dev1Id, amount_g: 5 } }),
+      );
+      const rememberRes = await fetch(`${baseUrl}/confirm/${rememberReq.request_id}`, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({ token: ownerToken, remember: "1", action: "deny" }),
+      });
+      assert.equal(rememberRes.status, 200);
+      assert.match(rememberRes.headers.get("set-cookie") ?? "", /aipap_confirm_session=/);
+
+      // Logout revokes the browser session immediately.
+      const logoutRes = await fetch(`${baseUrl}/confirm/logout`, {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded", cookie: ownerCookie },
+        body: new URLSearchParams({ csrf_token: csrfMatch[1]! }),
+        redirect: "manual",
+      });
+      assert.equal(logoutRes.status, 303);
+      const loggedOutPage = await fetch(`${baseUrl}/confirm/${sessionReqId}`, {
+        headers: { cookie: ownerCookie },
+      }).then((r) => r.text());
+      assert.equal(loggedOutPage.includes("Sign out"), false);
+
+      // Helper browser session is immediately invalidated when its grant is revoked.
+      const helperFeedGrant = await httpJson(baseUrl, "POST", "/v1/grants", ownerToken, {
+        helper_id: "usr_helper_feed1",
+        device_ids: [dev1Id],
+        actions: ["read", "feed"],
+        expires_at: formatUtcTimestamp(serverTimeMs + 3600_000),
+      });
+      assert.equal(helperFeedGrant.status, 201);
+      const helperTicketRes = await httpJson(
+        baseUrl,
+        "POST",
+        "/v1/confirm-sessions",
+        helperFeedGrant.data.token as string,
+        {},
+      );
+      assert.equal(helperTicketRes.status, 201);
+      const helperSignIn = await fetch(
+        `${baseUrl}${new URL(helperTicketRes.data.login_url as string).pathname}`,
+        { redirect: "manual" },
+      );
+      assert.equal(helperSignIn.status, 303);
+      const helperCookie = (helperSignIn.headers.get("set-cookie") ?? "").split(";")[0]!;
+      assert.equal((await httpJson(baseUrl, "DELETE", `/v1/grants/${helperFeedGrant.data.grant_id}`, ownerToken)).status, 200);
+      const revokedInbox = await fetch(`${baseUrl}/confirm`, { headers: { cookie: helperCookie } }).then((r) => r.text());
+      assert.equal(revokedInbox.includes("Sign in to confirm feed requests"), true);
 
       const formReplay = await fetch(`${baseUrl}/confirm/${req2Id}`, {
         method: "POST",
@@ -562,7 +875,9 @@ describe("MCP server and human-confirmed feed requests", () => {
       });
       assert.equal(formReplay.status, 409);
 
-      // 11. Deny stops dispensing permanently.
+      assert.equal(feeder1.getState().feeder.used_g, 35);
+
+      // 11. Deny stops dispensing permanently and is visible via feed_request_status.
       const req3 = parseToolJson(
         await assistantClient.callTool({ name: "feed_request", arguments: { device_id: dev1Id, amount_g: 10 } }),
       );
@@ -572,6 +887,11 @@ describe("MCP server and human-confirmed feed requests", () => {
         (await httpJson(baseUrl, "POST", `/v1/feed-requests/${req3Id}/deny`, ownerToken, {})).status,
         200,
       );
+      const deniedStatus = parseToolJson(
+        await assistantClient.callTool({ name: "feed_request_status", arguments: { request_id: req3Id } }),
+      );
+      assert.equal(deniedStatus.status, "denied");
+      assert.equal(deniedStatus.outcome, "denied");
       assert.equal(
         (
           await httpJson(baseUrl, "POST", `/v1/feed-requests/${req3Id}/confirm`, undefined, {
@@ -580,7 +900,7 @@ describe("MCP server and human-confirmed feed requests", () => {
         ).status,
         409,
       );
-      assert.equal(feeder1.getState().feeder.used_g, 30);
+      assert.equal(feeder1.getState().feeder.used_g, 35);
 
       // 12. Expired request cannot be confirmed and reports effective status 'expired'.
       const req4 = parseToolJson(
@@ -608,7 +928,12 @@ describe("MCP server and human-confirmed feed requests", () => {
         (await httpJson(baseUrl, "POST", `/v1/feed-requests/${req4Id}/confirm`, ownerToken, {})).status,
         410,
       );
-      assert.equal(feeder1.getState().feeder.used_g, 30);
+      const expiredStatus = parseToolJson(
+        await assistantClient.callTool({ name: "feed_request_status", arguments: { request_id: req4Id } }),
+      );
+      assert.equal(expiredStatus.status, "expired");
+      assert.equal(expiredStatus.outcome, "expired");
+      assert.equal(feeder1.getState().feeder.used_g, 35);
 
       // 13. Privacy: tracker.position, tracker.zone, and exact pet weight_g are stripped from BOTH /mcp
       //     and HTTP endpoints for assistant grants, while owner HTTP retains them and feeder portions stay.
@@ -795,7 +1120,7 @@ describe("MCP server and human-confirmed feed requests", () => {
         ).status,
         410,
       );
-      assert.equal(feeder1.getState().feeder.used_g, 30);
+      assert.equal(feeder1.getState().feeder.used_g, 35);
     } finally {
       for (const c of clients) {
         await c.close().catch(() => {});

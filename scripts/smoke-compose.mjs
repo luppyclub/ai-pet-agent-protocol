@@ -131,7 +131,7 @@ const toolsRes = await mcpCall(assistantToken, 1, "tools/list", {});
 assert.equal(toolsRes.status, 200);
 assert.deepEqual(
   toolsRes.data.result.tools.map((t) => t.name).sort(),
-  ["device_status", "devices_list", "events_list", "feed_request"],
+  ["device_status", "devices_list", "events_list", "feed_request", "feed_request_status"],
 );
 
 const reqRes = await mcpCall(assistantToken, 2, "tools/call", {
@@ -155,7 +155,11 @@ assert.ok(codeMatch, "gateway logs should contain one-time code for pending feed
 const confirm1 = await api("POST", `/v1/feed-requests/${reqPayload.request_id}/confirm`, undefined, {
   code: codeMatch[1],
 });
-assert.equal(confirm1.status, 202);
+assert.equal(confirm1.status, 200);
+assert.equal(confirm1.data.outcome, "done");
+assert.equal(confirm1.data.reply?.dispensed_g, 10);
+assert.ok(typeof confirm1.data.command_status_url === "string");
+assert.ok(typeof confirm1.data.confirm_url === "string");
 const confirm2 = await api("POST", `/v1/feed-requests/${reqPayload.request_id}/confirm`, undefined, {
   code: codeMatch[1],
 });

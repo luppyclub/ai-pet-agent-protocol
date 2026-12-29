@@ -76,12 +76,13 @@ Point any Streamable HTTP MCP client at:
 - URL: `http://127.0.0.1:8080/mcp`
 - Header: `Authorization: Bearer <ASSISTANT_TOKEN>`
 
-The gateway exposes exactly four MCP tools:
+The gateway exposes five MCP tools:
 
 - `devices_list` — list accessible devices (location fields omitted)
 - `device_status` — inspect one device's description and state
 - `events_list` — query events (`since`, `since_seq`, `type`, `limit`; `tracker.zone` omitted)
-- `feed_request` — create a **pending** feeding request that waits for human confirmation
+- `feed_request` — create a **pending** feeding request that waits for human confirmation (amounts above the device's known limits are rejected immediately)
+- `feed_request_status` — check the fate of a request created with this assistant token (`pending_confirmation`, `denied`, `expired`, `sent`, `unknown`, `done`, `rejected`, or `failed`)
 
 ### Connect Claude Code
 
@@ -97,7 +98,7 @@ EOF
 export ASSISTANT_TOKEN
 claude -p "Did the cat eat today?" \
   --mcp-config aipap.mcp.json --strict-mcp-config --tools "" \
-  --allowedTools "mcp__aipap__devices_list,mcp__aipap__device_status,mcp__aipap__events_list,mcp__aipap__feed_request"
+  --allowedTools "mcp__aipap__devices_list,mcp__aipap__device_status,mcp__aipap__events_list,mcp__aipap__feed_request,mcp__aipap__feed_request_status"
 ```
 
 - `--mcp-config` loads the gateway, and `--strict-mcp-config` skips your other MCP servers.
@@ -153,10 +154,17 @@ curl -sf -H "Authorization: Bearer $TOKEN" "http://127.0.0.1:8080/v1/devices/$DE
   | node -e "const d = JSON.parse(require('fs').readFileSync(0,'utf8')); console.log('used_g =', d.state.feeder.used_g)"
 ```
 
-Approve it once using either channel:
+Sign your browser in once so you do not have to paste the owner token or look up one-time codes for every request. Either mint a single-use sign-in link from the shell where you set `TOKEN`:
 
-- **Browser page:** open `http://127.0.0.1:8080/confirm/$REQ_ID`, paste your owner token (or the one-time code from gateway logs), and click **Confirm feed**. The page then shows the device's answer: how much it dispensed, or why it refused.
-- **One-time code via CLI:**
+```sh
+curl -sf -X POST -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8080/v1/confirm-sessions \
+  | node -e "console.log(JSON.parse(require('fs').readFileSync(0,'utf8')).login_url)"
+```
+
+Open that link in your browser (it sets a revocable 12-hour `HttpOnly` session cookie and opens `/confirm`, listing pending requests). Then approve a request using either channel:
+
+- **Browser page (signed in):** open `http://127.0.0.1:8080/confirm/$REQ_ID` (or click **Review** from `/confirm`) and click **Confirm feed** — no token or log lookup needed. If you have not signed in yet, the page also lets you paste your owner token once (with **Keep this browser signed in** checked) or enter the one-time code from gateway logs. After confirming, the page shows the device's answer; refreshing it later shows the latest reply too.
+- **One-time code or owner token via CLI:**
 
 ```sh
 docker compose -f cloud/compose.yaml logs gateway | grep "$REQ_ID"
@@ -166,7 +174,9 @@ curl -sf -X POST -H "Content-Type: application/json" \
   "http://127.0.0.1:8080/v1/feed-requests/$REQ_ID/confirm"
 ```
 
-The CLI call returns `202 Accepted` with a `command` object. That means the command was sent, not that food came out: the device can still refuse it, for example above a limit. Its answer is in `reply` at `GET /v1/devices/$DEVICE_ID/commands/<command_id>` (owner token).
+The CLI call waits up to 5 seconds for the device's reply. If the feeder answers in time, it returns `200 OK` with `outcome` (`done`, `rejected`, or `failed`), `reply`, and `message`. If no reply arrives yet, it returns `202 Accepted` with `outcome: "sent"`, `confirm_url` (readable in a browser without a token), and `command_status_url` (`GET /v1/devices/$DEVICE_ID/commands/<command_id>`, requires an owner or helper token).
+
+The assistant can check the same outcome with `feed_request_status` (`request_id`), including when the device refused the command. Requests above the device's known portion or rolling 24-hour limits are rejected immediately by `feed_request` before asking a human.
 
 Running the confirmation a second time returns `409 Conflict` and sends no extra command. The command that ran is marked `actor.type: "assistant"` and `confirmed_by.type: "owner"`, and the virtual feeder still checks its own portion and daily limits.
 

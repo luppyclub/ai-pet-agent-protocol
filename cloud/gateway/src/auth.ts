@@ -34,6 +34,14 @@ export class Authenticator {
     this.ownerTokenHash = sha256Hex(ownerToken);
   }
 
+  isOwnerTokenHashCurrent(hash: string): boolean {
+    return constantTimeHexEqual(hash, this.ownerTokenHash);
+  }
+
+  getOwnerTokenHash(): string {
+    return this.ownerTokenHash;
+  }
+
   authenticate(authHeader: string | undefined): Principal | null {
     if (!authHeader || !authHeader.startsWith("Bearer ")) return null;
     const token = authHeader.slice("Bearer ".length).trim();
